@@ -33,9 +33,9 @@ router.post('/', authorize('student', 'vendor'), upload.single('screenshot'), as
       status: 'open',
     });
 
-    // Notify all sub-admins (excluding super admin per rules)
+    // Notify the reviewers who can open the ticket.
     try {
-      const admins = await User.find({ role: 'subadmin' });
+      const admins = await User.find({ role: req.user.role === 'vendor' ? 'admin' : 'subadmin', status: 'active' });
       for (const admin of admins) {
         await Notification.create({
           recipient: admin._id,

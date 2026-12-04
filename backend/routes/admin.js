@@ -5,6 +5,9 @@ const Transaction = require('../models/Transaction');
 const Complaint = require('../models/Complaint');
 const Notification = require('../models/Notification');
 const bcrypt = require('bcryptjs');
+const { getStudentFeeTotal } = require('../utils/fees');
+const { validId, paymentError, toPaise, adjustBalance } = require('../utils/payment');
+const mongoose = require('mongoose');
 const { protect, authorize } = require('../middleware/auth');
 
 // Apply protection & authorization to all routes in this file
@@ -25,28 +28,42 @@ const hashValue = async (val) => {
 // @route   GET /api/admin/users
 router.get('/users', async (req, res) => {
   try {
-    const { role, search, status } = req.query;
-    let query = {};
+    const { role, search, status, view } = req.query;
+    const isSubadmin = req.user.role === 'subadmin';
+    const paged = isSubadmin && ['directory', 'reviews'].includes(view);
+    const query = {};
+    if (isSubadmin) query.role = 'student';
+    else if (typeof role === 'string') query.role = role;
 
-    if (req.user.role === 'subadmin') {
-      // Sub-admins are strictly restricted to student accounts only
-      query.role = 'student';
-    } else if (role) {
-      query.role = role;
+    if (typeof status === 'string') query.status = status;
+    if (typeof search === 'string' && search.trim()) {
+      const literal = search.trim().slice(0, 120).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      query.$or = [{ name: { $regex: literal, $options: 'i' } }, { email: { $regex: literal, $options: 'i' } }];
     }
 
-    if (status) query.status = status;
-    if (search) {
-      query.$or = [
-        { name: { $regex: search, $options: 'i' } },
-        { email: { $regex: search, $options: 'i' } },
-      ];
+    if (isSubadmin && view === 'reviews') {
+      query.kycStatus = 'pending';
+      query.kycDocument = { $exists: true, $nin: ['', null] };
     }
 
-    let users = await User.find(query).sort({ createdAt: -1 });
+    const matches = User.find(query);
+    const directoryFields = 'name email role status createdAt kycStatus kycSubmittedAt kycReviewedAt kycRejectionReason';
+    const fields = isSubadmin ? directoryFields : directoryFields + ' updatedAt walletBalance totalEarnings profileImage';
+    matches.select(view === 'directory' ? fields : fields + ' kycDocument');
+    if (paged && view === 'reviews') matches.sort({ kycSubmittedAt: 1, createdAt: 1, _id: 1 });
+    else matches.sort({ createdAt: -1, _id: -1 });
 
-    if (role === 'subadmin') {
-      const Complaint = require('../models/Complaint');
+    if (paged) {
+      const page = Math.max(1, Math.min(10000, Number.parseInt(req.query.page, 10) || 1));
+      const limit = 25;
+      const [total, users] = await Promise.all([
+        User.countDocuments(query), matches.skip((page - 1) * limit).limit(limit).lean(),
+      ]);
+      return res.json({ success: true, count: users.length, users, page, hasMore: page * limit < total });
+    }
+
+    let users = await matches;
+    if (!isSubadmin && role === 'subadmin') {
       users = await Promise.all(
         users.map(async (u) => {
           const kycVerifiedCount = await User.countDocuments({ kycVerifiedBy: u._id });
@@ -67,38 +84,40 @@ router.get('/users', async (req, res) => {
   }
 });
 
+router.get('/users/:id/fees', async (req, res, next) => {
+  try {
+    if (!validId(req.params.id)) throw paymentError(404, 'Student not found.');
+    const student = await User.findOne({ _id: req.params.id, role: 'student' }).select('_id');
+    if (!student) throw paymentError(404, 'Student not found.');
+    res.json({ success: true, totalPaise: await getStudentFeeTotal(student._id) });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // @desc    Freeze / Suspend / Activate user accounts
 // @route   POST /api/admin/users/status
 router.post('/users/status', async (req, res) => {
   try {
-    const { userId, status } = req.body;
-
-    if (!['active', 'suspended', 'frozen'].includes(status)) {
-      return res.status(400).json({ success: false, error: 'Invalid status update' });
+    const { userId, status, expectedStatus } = req.body;
+    const states = ['active', 'suspended', 'frozen'];
+    if (!validId(userId) || !states.includes(status) || (expectedStatus !== undefined && !states.includes(expectedStatus))) {
+      return res.status(400).json({ success: false, error: 'Invalid account status update.' });
     }
 
-    const user = await User.findById(userId);
-    if (!user) {
-      return res.status(404).json({ success: false, error: 'User not found' });
-    }
+    const match = { _id: userId };
+    if (req.user.role === 'subadmin') match.role = 'student';
+    const target = await User.findOne(match).select('status');
+    if (!target) return res.status(404).json({ success: false, error: 'User not found.' });
 
-    // Sub-admins can only modify student accounts
-    if (req.user.role === 'subadmin' && user.role !== 'student') {
-      return res.status(403).json({ success: false, error: 'Sub-admins are only authorized to modify student accounts' });
-    }
-
-    // Sub-admins cannot freeze admins
-    if (user.role === 'admin' && req.user.role === 'subadmin') {
-      return res.status(403).json({ success: false, error: 'Sub-admins cannot modify main admin accounts' });
-    }
-
-    const oldStatus = user.status;
-    user.status = status;
-    await user.save();
+    const user = await User.findOneAndUpdate(
+      { ...match, status: expectedStatus ?? target.status }, { $set: { status } }, { new: true }
+    ).select('name email role status');
+    if (!user) return res.status(409).json({ success: false, error: 'The account changed. Refresh the student list before trying again.' });
 
     // Notify the user about status changes
     try {
-      await Notification.create({
+      if (target.status !== status) await Notification.create({
         recipient: user._id,
         title: 'Account Status Update',
         message: `Your account status has been updated to ${status.toUpperCase()} by the administrator.`,
@@ -108,20 +127,9 @@ router.post('/users/status', async (req, res) => {
       console.error('Failed to create status notification:', err);
     }
 
-    // If unfreezing from 'frozen' to 'active', clear all transaction history for this user
-    let deletedCount = 0;
-    if (oldStatus === 'frozen' && status === 'active') {
-      const deleteResult = await Transaction.deleteMany({
-        $or: [{ sender: user._id }, { receiver: user._id }]
-      });
-      deletedCount = deleteResult.deletedCount;
-    }
-
     res.status(200).json({
       success: true,
-      message: oldStatus === 'frozen' && status === 'active'
-        ? `Account status set to ACTIVE. Cleared ${deletedCount} transaction logs.`
-        : `Account status for ${user.name} set to: ${status.toUpperCase()}`,
+      message: `Account status set to ${status.toUpperCase()}.`,
       user,
     });
   } catch (err) {
@@ -144,10 +152,14 @@ router.post('/users/reset-mpin', async (req, res) => {
 // @route   POST /api/admin/subadmins
 router.post('/subadmins', authorize('admin'), async (req, res) => {
   try {
-    const { name, email, password } = req.body;
-
-    if (!name || !email || !password) {
-      return res.status(400).json({ success: false, error: 'Please provide all details' });
+    const name = typeof req.body.name === 'string' ? req.body.name.trim() : '';
+    const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const { password } = req.body;
+    if (!name || name.length > 100 || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ success: false, error: 'Enter a name and valid email address.' });
+    }
+    if (typeof password !== 'string' || password.length < 8 || Buffer.byteLength(password, 'utf8') > 72) {
+      return res.status(400).json({ success: false, error: 'Use a password with at least 8 characters and at most 72 bytes.' });
     }
 
     const exists = await User.findOne({ email });
@@ -186,49 +198,45 @@ router.post('/subadmins', authorize('admin'), async (req, res) => {
 
 // @desc    Approve / Reject user KYC document
 // @route   POST /api/admin/kyc-approve
-router.post('/kyc-approve', async (req, res) => {
+router.post('/kyc-approve', async (req, res, next) => {
   try {
-    const { vendorId, action, rejectionReason } = req.body; // vendorId contains student or vendor ID
-
-    if (!['approve', 'reject'].includes(action)) {
-      return res.status(400).json({ success: false, error: 'Action must be approve or reject' });
+    const { vendorId, action, rejectionReason, document } = req.body;
+    if (!validId(vendorId) || !['approve', 'reject'].includes(action)) {
+      throw paymentError(400, 'Choose a valid identity submission and review decision.');
     }
 
-    const targetUser = await User.findById(vendorId);
-    if (!targetUser) {
-      return res.status(404).json({ success: false, error: 'User not found' });
-    }
+    const role = req.user.role === 'subadmin' ? 'student' : { $in: ['student', 'vendor'] };
+    const target = await User.findOne({ _id: vendorId, role }).select('name role kycDocument');
+    if (!target) throw paymentError(404, 'Identity submission not found.');
 
-    if (!['student', 'vendor'].includes(targetUser.role)) {
-      return res.status(400).json({ success: false, error: 'Only student or vendor profiles require KYC verification' });
-    }
+    const reason = action === 'reject'
+      ? (typeof rejectionReason === 'string' && rejectionReason.trim().slice(0, 300)) ||
+        'Please upload a clearer image of your identity document.'
+      : '';
+    const reviewed = await User.findOneAndUpdate({
+      _id: target.id, role, kycStatus: 'pending',
+      kycDocument: typeof document === 'string' && document ? document : { $exists: true, $nin: ['', null] },
+    }, {
+      $set: {
+        kycStatus: action === 'approve' ? 'approved' : 'rejected',
+        kycVerifiedBy: req.user.id,
+        kycReviewedAt: new Date(),
+        kycRejectionReason: reason,
+      },
+    }, { new: true }).select('name role kycStatus kycReviewedAt kycRejectionReason');
 
-    targetUser.kycStatus = action === 'approve' ? 'approved' : 'rejected';
-    targetUser.kycVerifiedBy = req.user.id;
-    await targetUser.save();
+    if (!reviewed) throw paymentError(409, 'This submission changed or was already reviewed. Refresh the queue.');
 
-    // Notify the user about their KYC update
-    try {
-      await Notification.create({
-        recipient: targetUser._id,
-        title: action === 'approve' ? 'KYC Verification Approved' : 'KYC Verification Rejected',
-        message: action === 'approve'
-          ? 'Your Student/Vendor ID verification has been approved. All wallet functionalities are now unlocked.'
-          : `Your Student/Vendor ID verification was rejected. Reason: ${rejectionReason || 'Invalid document format/blurry photo. Please raise a support complaint.'}`,
-        type: 'kyc',
-      });
-    } catch (notifErr) {
-      console.error('Failed to create KYC notification:', notifErr);
-    }
+    await Notification.create({
+      recipient: reviewed.id,
+      title: action === 'approve' ? 'Identity approved' : 'Identity document needs attention',
+      message: action === 'approve' ? 'Your identity document was approved.' : reason,
+      type: 'kyc',
+    }).catch(err => console.error('Failed to notify identity review:', err.message));
 
-    res.status(200).json({
-      success: true,
-      message: `KYC for ${targetUser.name} has been ${targetUser.kycStatus.toUpperCase()}`,
-      user: targetUser,
-    });
+    res.json({ success: true, user: reviewed });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ success: false, error: 'Failed to process KYC request' });
+    next(err);
   }
 });
 
@@ -241,8 +249,9 @@ router.post('/kyc-approve', async (req, res) => {
 router.get('/complaints', async (req, res) => {
   try {
     const { status } = req.query;
-    let query = {};
-    if (status) query.status = status;
+    const query = {};
+    if (status === 'unresolved') query.status = { $in: ['open', 'in-progress'] };
+    else if (['open', 'in-progress', 'resolved'].includes(status)) query.status = status;
 
     if (req.user.role === 'subadmin') {
       // Sub-admins are restricted to student complaints only
@@ -265,43 +274,34 @@ router.get('/complaints', async (req, res) => {
 
 // @desc    Respond to/resolve student complaint
 // @route   POST /api/admin/complaints/:id/resolve
-router.post('/complaints/:id/resolve', async (req, res) => {
+router.post('/complaints/:id/resolve', async (req, res, next) => {
   try {
-    const { response } = req.body;
-    if (!response) {
-      return res.status(400).json({ success: false, error: 'Please provide response text to resolve' });
+    const response = typeof req.body.response === 'string' ? req.body.response.trim() : '';
+    if (!validId(req.params.id)) throw paymentError(404, 'Ticket not found.');
+    if (!response || response.length > 2000) throw paymentError(400, 'Enter a response of up to 2,000 characters.');
+
+    const target = await Complaint.findById(req.params.id).select('student').populate('student', 'role');
+    if (!target || (req.user.role === 'subadmin' && target.student?.role !== 'student')) {
+      throw paymentError(404, 'Ticket not found.');
     }
 
-    const complaint = await Complaint.findById(req.params.id);
-    if (!complaint) {
-      return res.status(404).json({ success: false, error: 'Complaint not found' });
-    }
+    const complaint = await Complaint.findOneAndUpdate(
+      { _id: target.id, status: { $ne: 'resolved' } },
+      { $set: { response, status: 'resolved', resolvedBy: req.user.id } },
+      { new: true }
+    );
+    if (!complaint) throw paymentError(409, 'This ticket was already resolved.');
 
-    complaint.response = response;
-    complaint.status = 'resolved';
-    complaint.resolvedBy = req.user.id;
-    await complaint.save();
+    await Notification.create({
+      recipient: complaint.student,
+      title: 'Support ticket resolved',
+      message: `Your ticket "${complaint.title}" has a reply in Support.`,
+      type: 'complaint',
+    }).catch(err => console.error('Failed to notify ticket resolution:', err.message));
 
-    // Notify the user about their complaint resolution
-    try {
-      await Notification.create({
-        recipient: complaint.student,
-        title: 'Support Ticket Resolved',
-        message: `Your complaint regarding "${complaint.title}" has been resolved. Response: "${response}".`,
-        type: 'complaint',
-      });
-    } catch (notifErr) {
-      console.error('Failed to create complaint resolution notification:', notifErr);
-    }
-
-    res.status(200).json({
-      success: true,
-      message: 'Complaint marked as RESOLVED',
-      complaint,
-    });
+    res.json({ success: true, complaint });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ success: false, error: 'Failed to resolve complaint' });
+    next(err);
   }
 });
 
@@ -316,7 +316,8 @@ router.get('/analytics', async (req, res) => {
     const isSubadmin = req.user.role === 'subadmin';
 
     // 1. User metrics
-    const studentCount = await User.countDocuments({ role: 'student' });
+    const studentIds = isSubadmin ? await User.find({ role: 'student' }).distinct('_id') : [];
+    const studentCount = isSubadmin ? studentIds.length : await User.countDocuments({ role: 'student' });
     const vendorCount = isSubadmin ? 0 : await User.countDocuments({ role: 'vendor' });
     const subadminCount = isSubadmin ? 0 : await User.countDocuments({ role: 'subadmin' });
 
@@ -324,8 +325,6 @@ router.get('/analytics', async (req, res) => {
     let txnQuery = { status: 'success' };
     if (isSubadmin) {
       // Limit to transactions where a student is involved
-      const studentUsers = await User.find({ role: 'student' }).select('_id');
-      const studentIds = studentUsers.map((u) => u._id);
       txnQuery.$or = [{ sender: { $in: studentIds } }, { receiver: { $in: studentIds } }];
     }
 
@@ -335,8 +334,6 @@ router.get('/analytics', async (req, res) => {
     // Aggregation query matches
     const volumeMatch = { status: 'success', type: { $in: ['pay', 'send'] } };
     if (isSubadmin) {
-      const studentUsers = await User.find({ role: 'student' }).select('_id');
-      const studentIds = studentUsers.map((u) => u._id);
       volumeMatch.$or = [{ sender: { $in: studentIds } }, { receiver: { $in: studentIds } }];
     }
 
@@ -354,14 +351,12 @@ router.get('/analytics', async (req, res) => {
     ]);
 
     // 5. Pending items counts
-    const pendingKycCount = await User.countDocuments({ role: 'student', kycStatus: 'pending' });
-    
-    let activeComplaintsCountQuery = { status: 'open' };
-    if (isSubadmin) {
-      const studentUsers = await User.find({ role: 'student' }).select('_id');
-      const studentIds = studentUsers.map((u) => u._id);
-      activeComplaintsCountQuery.student = { $in: studentIds };
-    }
+    const pendingKycCount = await User.countDocuments({
+      role: 'student', kycStatus: 'pending', kycDocument: { $exists: true, $nin: ['', null] },
+    });
+
+    const activeComplaintsCountQuery = { status: { $in: ['open', 'in-progress'] } };
+    if (isSubadmin) activeComplaintsCountQuery.student = { $in: studentIds };
     const activeComplaintsCount = await Complaint.countDocuments(activeComplaintsCountQuery);
 
     // 6. Build recent transactions list
@@ -418,7 +413,8 @@ router.get('/redeem-requests', async (req, res) => {
       return res.status(403).json({ success: false, error: 'Sub-admins are not authorized to view or manage redeem requests' });
     }
 
-    const requests = await Transaction.find({ type: 'redeem', status: 'pending' })
+    const requests = await Transaction.find({ type: 'redeem', status: { $in: ['pending', 'approved'] } })
+      .select('+payoutBank')
       .populate('sender', 'name email role bankDetails')
       .sort({ createdAt: -1 });
 
@@ -431,75 +427,47 @@ router.get('/redeem-requests', async (req, res) => {
 
 // @desc    Approve / Reject vendor redeem request
 // @route   POST /api/admin/redeem-approve
-router.post('/redeem-approve', async (req, res) => {
+router.post('/redeem-approve', async (req, res, next) => {
   try {
-    if (req.user.role === 'subadmin') {
-      return res.status(403).json({ success: false, error: 'Sub-admins are not authorized to view or manage redeem requests' });
-    }
-
+    if (req.user.role !== 'admin') throw paymentError(403, 'Only administrators can manage payouts.');
     const { transactionId, action } = req.body;
-
-    if (!['approve', 'reject'].includes(action)) {
-      return res.status(400).json({ success: false, error: 'Action must be approve or reject' });
+    if (!validId(transactionId) || !['approve', 'reject', 'settle'].includes(action)) {
+      throw paymentError(400, 'Select a payout and an action.');
+    }
+    const reference = typeof req.body.transferReference === 'string' ? req.body.transferReference.trim() : '';
+    if (action === 'settle' && !/^[a-zA-Z0-9][a-zA-Z0-9 /-]{3,79}$/.test(reference)) {
+      throw paymentError(400, 'Enter a valid bank transfer reference.');
     }
 
-    const transaction = await Transaction.findById(transactionId).populate('sender');
-    if (!transaction || transaction.type !== 'redeem') {
-      return res.status(404).json({ success: false, error: 'Redeem request not found' });
-    }
-
-    if (transaction.status !== 'pending') {
-      return res.status(400).json({ success: false, error: 'Redeem request has already been processed' });
-    }
-
-    if (action === 'approve') {
-      transaction.status = 'success';
-      await transaction.save();
-
-      // Notify the vendor
-      try {
-        await Notification.create({
-          recipient: transaction.sender._id,
-          title: 'Redeem Request Settled',
-          message: `Your redeem request of ₹${transaction.amount.toFixed(2)} was approved and settled to your bank account successfully.`,
-          type: 'transaction',
-        });
-      } catch (notifErr) {
-        console.error('Failed to notify vendor of approved redeem:', notifErr);
+    const status = { approve: 'approved', reject: 'failed', settle: 'success' }[action];
+    const transaction = await mongoose.connection.transaction(async session => {
+      const updated = await Transaction.findOneAndUpdate(
+        { _id: transactionId, type: 'redeem', status: action === 'settle' ? 'approved' : 'pending' },
+        { $set: { status, ...(action === 'settle' && { transferReference: reference }) } },
+        { new: true, session }
+      );
+      if (!updated) throw paymentError(409, 'The payout status has changed. Refresh the queue.');
+      if (action === 'reject') {
+        const ledger = await User.updateOne(
+          { _id: updated.sender, role: 'vendor' }, adjustBalance({ walletBalance: updated.amount }), { session }
+        );
+        if (!ledger.matchedCount) throw paymentError(409, 'Could not return this payout to the vendor wallet.');
       }
-    } else {
-      transaction.status = 'failed';
-      await transaction.save();
-
-      // Refund the vendor
-      const vendor = transaction.sender;
-      if (vendor) {
-        vendor.walletBalance += transaction.amount;
-        vendor.totalEarnings += transaction.amount;
-        await vendor.save();
-      }
-
-      // Notify the vendor
-      try {
-        await Notification.create({
-          recipient: transaction.sender._id,
-          title: 'Redeem Request Rejected',
-          message: `Your redeem request of ₹${transaction.amount.toFixed(2)} was rejected by the administrator. The funds have been refunded back to your wallet balance.`,
-          type: 'transaction',
-        });
-      } catch (notifErr) {
-        console.error('Failed to notify vendor of rejected redeem:', notifErr);
-      }
-    }
-
-    res.status(200).json({
-      success: true,
-      message: `Redeem request of ₹${transaction.amount} has been ${action === 'approve' ? 'APPROVED & SETTLED' : 'REJECTED & REFUNDED'}`,
-      transaction,
+      return updated;
     });
+
+    const amount = `₹${transaction.amount.toFixed(2)}`;
+    const labels = {
+      approve: ['Payout approved', `Your ${amount} payout was approved and is awaiting a bank transfer.`],
+      reject: ['Payout declined', `${amount} was returned to your available balance.`],
+      settle: ['Payout settled', `The administrator recorded your ${amount} bank transfer. Reference ${reference}.`],
+    };
+    await Notification.create({
+      recipient: transaction.sender, title: labels[action][0], message: labels[action][1], type: 'transaction',
+    }).catch(err => console.error('Could not notify vendor of payout update:', err.message));
+    res.json({ success: true, transaction });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ success: false, error: 'Failed to process redeem request' });
+    next(err);
   }
 });
 
@@ -511,48 +479,46 @@ router.post('/add-balance', async (req, res) => {
 
 // @desc    Add central funds to Institute Balance (Admin only)
 // @route   POST /api/admin/add-institute-funds
-router.post('/add-institute-funds', async (req, res) => {
+router.post('/add-institute-funds', authorize('admin'), async (req, res, next) => {
   try {
-    if (req.user.role !== 'admin') {
-      return res.status(403).json({ success: false, error: 'Only main administrator is authorized to load institute funds' });
+    const { amount, description, requestId } = req.body;
+    const paise = toPaise(amount);
+    if (!paise) throw paymentError(400, 'Enter a positive amount with up to two decimal places.');
+    if (requestId !== undefined && (typeof requestId !== 'string' || !/^[a-zA-Z0-9-]{1,80}$/.test(requestId))) {
+      throw paymentError(400, 'Invalid treasury request ID.');
     }
-    const { amount, description } = req.body;
-    const parsedAmount = parseFloat(amount);
-
-    if (isNaN(parsedAmount) || parsedAmount <= 0) {
-      return res.status(400).json({ success: false, error: 'Please enter a valid positive amount' });
-    }
-
-    // Load funds
+    const rupees = paise / 100;
     const { getInstituteFund } = require('../utils/fund');
+    const InstituteFund = require('../models/InstituteFund');
     const fund = await getInstituteFund();
 
-    const InstituteFund = require('../models/InstituteFund');
-    const fundUpdate = await InstituteFund.findOneAndUpdate(
-      { _id: fund._id },
-      { $inc: { balance: parsedAmount } },
-      { new: true }
-    );
-
-    // Create transaction log
-    const transaction = await Transaction.create({
-      sender: req.user.id, // recorded as added by this admin
-      receiver: null,
-      amount: parsedAmount,
-      type: 'add_institute_funds',
-      status: 'success',
-      description: description || 'Add Institute Funds',
+    const result = await mongoose.connection.transaction(async session => {
+      if (requestId) {
+        const existing = await Transaction.findOne({ sender: req.user.id, requestId }).session(session);
+        if (existing) {
+          if (existing.type !== 'add_institute_funds' || existing.amount !== rupees) {
+            throw paymentError(409, 'This treasury request ID is already in use.');
+          }
+          const balance = await InstituteFund.findById(fund.id).select('balance').session(session);
+          return { balance: balance.balance, transaction: existing };
+        }
+      }
+      const updated = await InstituteFund.findByIdAndUpdate(
+        fund.id, adjustBalance({ balance: rupees }), { new: true, session }
+      );
+      if (!updated) throw paymentError(409, 'Institute fund is unavailable.');
+      const transaction = new Transaction({
+        sender: req.user.id, amount: rupees, type: 'add_institute_funds',
+        requestId,
+        description: (typeof description === 'string' && description.trim().slice(0, 250)) || 'Add Institute Funds',
+      });
+      await transaction.save({ session });
+      return { balance: updated.balance, transaction };
     });
 
-    res.status(200).json({
-      success: true,
-      message: `Successfully added ₹${parsedAmount.toFixed(2)} to central Institute Balance.`,
-      balance: fundUpdate.balance,
-      transaction,
-    });
+    res.json({ success: true, ...result });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ success: false, error: 'Failed to add institute funds' });
+    next(err);
   }
 });
 
@@ -596,10 +562,16 @@ router.get('/institute-funds/history', async (req, res) => {
 // @route   POST /api/admin/broadcast-notification
 router.post('/broadcast-notification', async (req, res) => {
   try {
-    const { targetGroup, targetEmail, title, message, type } = req.body;
+    const { targetGroup, targetEmail, type } = req.body;
+    const title = typeof req.body.title === 'string' ? req.body.title.trim() : '';
+    const message = typeof req.body.message === 'string' ? req.body.message.trim() : '';
+    const isSubadmin = req.user.role === 'subadmin';
+    if (isSubadmin && !['students', 'specific'].includes(targetGroup)) {
+      return res.status(403).json({ success: false, error: 'Sub-admins can only notify students.' });
+    }
 
-    if (!title || !message) {
-      return res.status(400).json({ success: false, error: 'Please provide both title and message' });
+    if (!title || !message || title.length > 120 || message.length > 1000) {
+      return res.status(400).json({ success: false, error: 'Use a title of up to 120 characters and a message of up to 1,000 characters.' });
     }
 
     let recipients = [];
@@ -612,7 +584,10 @@ router.post('/broadcast-notification', async (req, res) => {
     } else if (targetGroup === 'subadmins') {
       recipients = await User.find({ role: 'subadmin' }).select('_id');
     } else if (targetGroup === 'specific') {
-      const user = await User.findOne({ email: targetEmail });
+      if (typeof targetEmail !== 'string' || !targetEmail.trim()) {
+        return res.status(400).json({ success: false, error: 'Enter a recipient email.' });
+      }
+      const user = await User.findOne({ email: targetEmail.trim(), ...(isSubadmin && { role: 'student' }) });
       if (!user) {
         return res.status(404).json({ success: false, error: `User with email ${targetEmail} not found` });
       }

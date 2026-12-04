@@ -5,12 +5,8 @@ const sendEmail = async ({ to, subject, html, text }) => {
 
   // Development/Mock fallback if no valid key is provided
   if (!apiKey || apiKey.startsWith('SG.mock') || apiKey === 'SG.your_sendgrid_api_key_here') {
-    console.log('\n--- [EMAIL MOCK SERVICE] ---');
-    console.log(`To: ${to}`);
-    console.log(`Subject: ${subject}`);
-    console.log(`Text Body: ${text || 'N/A'}`);
-    console.log(`HTML Body: ${html || 'N/A'}`);
-    console.log('----------------------------\n');
+    if (process.env.NODE_ENV === 'production') throw new Error('Email delivery is not configured.');
+    console.info('Email delivery skipped in local development.');
     return { mock: true, success: true };
   }
 
@@ -23,13 +19,17 @@ const sendEmail = async ({ to, subject, html, text }) => {
     subject,
     text: text || '',
     html: html || '',
+    trackingSettings: {
+      clickTracking: { enable: false, enableText: false },
+      openTracking: { enable: false },
+    },
   };
 
   try {
     await sgMail.send(msg);
     return { mock: false, success: true };
   } catch (error) {
-    console.error('SendGrid Error:', error.response ? error.response.body : error.message);
+    console.error('SendGrid delivery failed:', error.code || 'unknown error');
     throw new Error('Email could not be sent');
   }
 };

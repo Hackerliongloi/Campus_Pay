@@ -18,6 +18,16 @@ const TransactionSchema = new mongoose.Schema({
     ref: 'User',
     default: null, // null if redeeming out to a bank account
   },
+  bill: { type: mongoose.Schema.Types.ObjectId, ref: 'Bill' },
+  originalPayment: { type: mongoose.Schema.Types.ObjectId, ref: 'Transaction' },
+  refundedPaise: { type: Number, default: 0 },
+  feeAdjustmentPaise: Number,
+  requestId: String,
+  payoutBank: {
+    type: new mongoose.Schema({ bankName: String, accountNo: String, ifsc: String }, { _id: false }),
+    select: false,
+  },
+  transferReference: String,
   amount: {
     type: Number,
     required: [true, 'Please add an amount'],
@@ -29,7 +39,7 @@ const TransactionSchema = new mongoose.Schema({
   },
   status: {
     type: String,
-    enum: ['pending', 'success', 'failed'],
+    enum: ['pending', 'approved', 'success', 'failed'],
     default: 'success',
   },
   description: {
@@ -39,5 +49,12 @@ const TransactionSchema = new mongoose.Schema({
 }, {
   timestamps: true,
 });
+
+TransactionSchema.index({ sender: 1, requestId: 1 }, {
+  unique: true,
+  partialFilterExpression: { requestId: { $type: 'string' } },
+});
+TransactionSchema.index({ sender: 1, createdAt: -1 });
+TransactionSchema.index({ receiver: 1, createdAt: -1 });
 
 module.exports = mongoose.model('Transaction', TransactionSchema);

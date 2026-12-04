@@ -19,6 +19,19 @@ app.use(
   })
 );
 
+// The administrator website and its cookie-authenticated API use the same origin.
+app.use('/admin', express.json({ limit: '16kb' }), require('./routes/adminWebsite'));
+
+// Password recovery pages stay on the same origin as the API.
+app.use('/account', (req, res, next) => {
+  res.set({
+    'Cache-Control': 'no-store',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': "default-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+  });
+  next();
+}, express.static(path.join(__dirname, 'account-web'), { index: false }));
+
 // CORS setup
 const corsOptions = {
   origin: function (origin, callback) {

@@ -2,8 +2,9 @@ const express = require('express');
 const router = express.Router();
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
+const bcrypt = require('bcryptjs');
 const User = require('../models/User');
-const Notification = require('../models/Notification');
+const { notifyKycReviewers } = require('../utils/kyc');
 const sendEmail = require('../utils/email');
 const upload = require('../middleware/upload');
 const { protect } = require('../middleware/auth');
@@ -19,8 +20,8 @@ const f2l = new Fido2Lib({
 });
 
 // Helper: Generate Session JWT Token
-const generateToken = (id) => {
-  return jwt.sign({ id }, process.env.JWT_SECRET || 'campus_pay_local_secret_key_123456789', {
+const generateToken = (user) => {
+  return jwt.sign({ id: user._id, version: user.sessionVersion }, process.env.JWT_SECRET || 'campus_pay_local_secret_key_123456789', {
     expiresIn: process.env.JWT_EXPIRE || '7d',
   });
 };
@@ -41,6 +42,9 @@ const formatUserResponse = async (user) => {
     profileImage: user.profileImage,
     kycStatus: user.kycStatus,
     kycDocument: user.kycDocument,
+    kycSubmittedAt: user.kycSubmittedAt,
+    kycReviewedAt: user.kycReviewedAt,
+    kycRejectionReason: user.kycRejectionReason,
     bankDetails: user.bankDetails,
     walletBalance,
     totalEarnings: user.totalEarnings,
@@ -50,313 +54,82 @@ const formatUserResponse = async (user) => {
 };
 
 
-// Helper: Generate temporary signed signup token
-const generateSignupToken = (payload) => {
-  return jwt.sign(payload, process.env.JWT_SECRET || 'campus_pay_local_secret_key_123456789', {
-    expiresIn: '30m', // 30 minutes to complete registration
-  });
-};
+const signupUploads = upload.fields([
+  { name: 'profileImage', maxCount: 1 },
+  { name: 'kycDocument', maxCount: 1 },
+]);
 
-// @desc    Register user (Initial Signup info - Stateless, does NOT write to DB yet)
-// @route   POST /api/auth/signup
-router.post('/signup', async (req, res) => {
+const uploadUrl = (file) => !file ? '' : file.path?.startsWith('http') ? file.path : `/uploads/${file.filename}`;
+const textField = (value) => typeof value === 'string' ? value.trim() : '';
+
+router.post('/signup', signupUploads, async (req, res, next) => {
   try {
-    const { name, email, password, role } = req.body;
+    const name = textField(req.body.name);
+    const email = textField(req.body.email).toLowerCase();
+    const { role, password, mpin } = req.body;
+    const kycDocument = uploadUrl(req.files?.kycDocument?.[0]);
 
-    if (!email || !password) {
-      return res.status(400).json({ success: false, error: 'Please enter all basic registration details' });
+    if (!['student', 'vendor'].includes(role)) {
+      return res.status(400).json({ success: false, error: 'Choose a student or vendor account.' });
+    }
+    if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ success: false, error: 'Enter your name and a valid email address.' });
+    }
+    if (typeof password !== 'string' || password.length < 8 || Buffer.byteLength(password, 'utf8') > 72) {
+      return res.status(400).json({ success: false, error: 'Use a password with at least 8 characters and at most 72 bytes.' });
+    }
+    if (typeof mpin !== 'string' || !/^\d{4}$/.test(mpin)) {
+      return res.status(400).json({ success: false, error: 'Set a four-digit transaction MPIN.' });
+    }
+    if (!kycDocument) {
+      return res.status(400).json({ success: false, error: 'Upload your identity document to continue.' });
     }
 
-    const userName = name || 'New User';
-
-    // Check if user already exists in DB
-    const userExists = await User.findOne({ email });
-    if (userExists) {
-      return res.status(400).json({ success: false, error: 'User already exists with this email' });
+    const bankDetails = role === 'vendor' ? {
+      bankName: textField(req.body.bankName),
+      accountNo: textField(req.body.accountNo),
+      ifsc: textField(req.body.ifsc).toUpperCase(),
+    } : undefined;
+    if (bankDetails && Object.values(bankDetails).some(value => !value)) {
+      return res.status(400).json({ success: false, error: 'Enter all bank settlement details.' });
     }
 
-    // Generate 6-digit OTP
-    const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
-    const otpExpires = Date.now() + 10 * 60 * 1000; // 10 minutes from now
+    const existing = await User.exists({ email }).collation({ locale: 'en', strength: 2 });
+    if (existing) {
+      return res.status(409).json({ success: false, error: 'This email already has an account. Please sign in.' });
+    }
 
-    // Always print OTP in console for easy development testing
-    console.log(`\n[DEV ONLY] OTP Code for ${email}: ${otpCode}\n`);
-
-    // Generate signed stateless signup token containing registration details
-    const signupToken = generateSignupToken({
-      name: userName,
-      email,
-      password,
-      role: role || 'student',
-      otpCode,
-      otpExpires,
+    const user = await User.create({
+      name, email, role, password, mpin, bankDetails, kycDocument, kycStatus: 'pending', kycSubmittedAt: new Date(),
+      profileImage: uploadUrl(req.files?.profileImage?.[0]),
     });
 
-    // Send OTP via Email
-    const emailHtml = `
-      <p>Dear User,</p>
-      <p>Your CAMPUS-PAY verification code is: <strong>${otpCode}</strong></p>
-      <p>This code is valid for 10 minutes. Please enter it on the signup screen to verify your email address.</p>
-      <p>Thank you,<br/>CAMPUS-PAY Team</p>
-    `;
+    await notifyKycReviewers(user);
 
-    await sendEmail({
-      to: email,
-      subject: `Your CAMPUS-PAY Code: ${otpCode}`,
-      html: emailHtml,
-      text: `Dear User, Your CAMPUS-PAY verification code is ${otpCode}. It is valid for 10 minutes.`,
-    });
-
-    res.status(201).json({
-      success: true,
-      message: 'Registration initiated. OTP sent to your registered email.',
-      signupToken,
-      email,
-    });
+    res.status(201).json({ success: true, token: generateToken(user), user: await formatUserResponse(user) });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ success: false, error: 'Registration failed. Server error.' });
+    if (err.code === 11000) {
+      return res.status(409).json({ success: false, error: 'This email already has an account. Please sign in.' });
+    }
+    next(err);
   }
 });
-
-// @desc    Verify OTP (Stateless - returns a signed verified details token)
-// @route   POST /api/auth/verify-otp
-router.post('/verify-otp', async (req, res) => {
-  try {
-    const { otp, signupToken } = req.body;
-
-    if (!otp || !signupToken) {
-      return res.status(400).json({ success: false, error: 'Missing OTP or signup session token' });
-    }
-
-    // Decode & verify signup session token
-    let decoded;
-    try {
-      decoded = jwt.verify(signupToken, process.env.JWT_SECRET || 'campus_pay_local_secret_key_123456789');
-    } catch (err) {
-      return res.status(400).json({ success: false, error: 'Invalid or expired signup session. Please start again.' });
-    }
-
-    const { name, email, password, role, otpCode, otpExpires } = decoded;
-
-    // Check if OTP matches and hasn't expired (allowing '123456' as a developer bypass in non-production)
-    const isDevBypass = process.env.NODE_ENV !== 'production' && otp === '123456';
-    if (!isDevBypass && (otpCode !== otp || Date.now() > otpExpires)) {
-      console.log('[DEBUG verify-otp] OTP mismatch. Expected:', otpCode, 'Received:', otp, 'Expired:', Date.now() > otpExpires);
-      return res.status(400).json({ success: false, error: 'Invalid or expired OTP code' });
-    }
-
-    // Generate a temporary completeProfileToken containing verified signup details
-    const completeProfileToken = jwt.sign(
-      { name, email, password, role },
-      process.env.JWT_SECRET || 'campus_pay_local_secret_key_123456789',
-      { expiresIn: '30m' }
-    );
-
-    res.status(200).json({
-      success: true,
-      message: 'Email successfully verified. Please complete your profile setup.',
-      token: completeProfileToken,
-    });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ success: false, error: 'Verification failed. Server error.' });
-  }
-});
-
-// @desc    Complete profile & Save user record to database (Saves user to DB only here)
-// @route   POST /api/auth/complete-profile
-router.post(
-  '/complete-profile',
-  upload.fields([
-    { name: 'profileImage', maxCount: 1 },
-    { name: 'kycDocument', maxCount: 1 },
-  ]),
-  async (req, res) => {
-    try {
-      console.log('[DEBUG complete-profile] Received request body:', req.body);
-      console.log('[DEBUG complete-profile] Received files:', req.files ? Object.keys(req.files) : 'No files');
-      if (req.files) {
-        Object.keys(req.files).forEach(key => {
-          console.log(`[DEBUG complete-profile] File field "${key}":`, req.files[key].map(f => ({
-            originalname: f.originalname,
-            mimetype: f.mimetype,
-            size: f.size
-          })));
-        });
-      }
-
-      // Extract registration session token from Authorization headers
-      let regToken;
-      if (
-        req.headers.authorization &&
-        req.headers.authorization.startsWith('Bearer')
-      ) {
-        regToken = req.headers.authorization.split(' ')[1];
-      }
-
-      if (!regToken) {
-        console.log('[DEBUG complete-profile] Authorization header missing or format incorrect');
-        return res.status(401).json({ success: false, error: 'Not authorized. Missing session token.' });
-      }
-
-      // Decode and verify registration token
-      let decoded;
-      try {
-        decoded = jwt.verify(regToken, process.env.JWT_SECRET || 'campus_pay_local_secret_key_123456789');
-      } catch (err) {
-        console.log('[DEBUG complete-profile] Token verification failed:', err.message);
-        return res.status(401).json({ success: false, error: 'Session expired. Please sign up again.' });
-      }
-
-      const { email, password, role } = decoded;
-      const name = req.body.name || decoded.name;
-
-      if (!name || name === 'New User') {
-        console.log('[DEBUG complete-profile] Name validation failed. name:', name);
-        return res.status(400).json({ success: false, error: 'Full name is required to complete profile' });
-      }
-
-      // Double check if email already registered in DB
-      const userExists = await User.findOne({ email });
-      if (userExists) {
-        console.log('[DEBUG complete-profile] Email already exists in DB:', email);
-        return res.status(400).json({ success: false, error: 'User is already registered' });
-      }
-
-      let mpin = undefined;
-      let profileImageUrl = '';
-      let bankDetails = undefined;
-      let kycDocumentUrl = '';
-      let kycStatus = undefined;
-
-      if (role === 'student') {
-        const mpinInput = req.body.mpin;
-        if (!mpinInput) {
-          console.log('[DEBUG complete-profile] Missing student MPIN');
-          return res.status(400).json({ success: false, error: 'Please set up your 4-digit MPIN' });
-        }
-        if (!/^\d{4}$/.test(mpinInput)) {
-          console.log('[DEBUG complete-profile] Invalid student MPIN:', mpinInput);
-          return res.status(400).json({ success: false, error: 'MPIN must be exactly 4 numeric digits' });
-        }
-        mpin = mpinInput;
-        kycStatus = 'pending';
-
-        // Mandatory Student ID Card Picture (KYC)
-        if (req.files && req.files['kycDocument']) {
-          const file = req.files['kycDocument'][0];
-          kycDocumentUrl = file.path && file.path.startsWith('http') ? file.path : `/uploads/${file.filename}`;
-        } else {
-          console.log('[DEBUG complete-profile] Missing mandatory student kycDocument file');
-          return res.status(400).json({ success: false, error: 'Student ID Card Picture is required for KYC verification' });
-        }
-
-        // Optional profile photo
-        if (req.files && req.files['profileImage']) {
-          const file = req.files['profileImage'][0];
-          profileImageUrl = file.path && file.path.startsWith('http') ? file.path : `/uploads/${file.filename}`;
-        }
-      } else if (role === 'vendor') {
-        const { accountNo, ifsc, bankName } = req.body;
-        if (!accountNo || !ifsc || !bankName) {
-          console.log('[DEBUG complete-profile] Missing vendor bank details:', { accountNo, ifsc, bankName });
-          return res.status(400).json({ success: false, error: 'Please provide all bank settlement details' });
-        }
-        const mpinInput = req.body.mpin;
-        if (!mpinInput) {
-          console.log('[DEBUG complete-profile] Missing vendor MPIN');
-          return res.status(400).json({ success: false, error: 'Please set up your 4-digit MPIN' });
-        }
-        if (!/^\d{4}$/.test(mpinInput)) {
-          console.log('[DEBUG complete-profile] Invalid vendor MPIN:', mpinInput);
-          return res.status(400).json({ success: false, error: 'MPIN must be exactly 4 numeric digits' });
-        }
-        mpin = mpinInput;
-        bankDetails = { accountNo, ifsc, bankName };
-        kycStatus = 'pending';
-
-        // Mandatory KYC Document for Vendor
-        if (req.files && req.files['kycDocument']) {
-          const file = req.files['kycDocument'][0];
-          kycDocumentUrl = file.path && file.path.startsWith('http') ? file.path : `/uploads/${file.filename}`;
-        } else {
-          console.log('[DEBUG complete-profile] Missing mandatory vendor kycDocument file');
-          return res.status(400).json({ success: false, error: 'Business Certificate/ID Picture is required for KYC verification' });
-        }
-
-        // Optional profile photo
-        if (req.files && req.files['profileImage']) {
-          const file = req.files['profileImage'][0];
-          profileImageUrl = file.path && file.path.startsWith('http') ? file.path : `/uploads/${file.filename}`;
-        }
-      }
-
-      // Create new user in the Database
-      const user = await User.create({
-        name,
-        email,
-        password, // Schema's pre-save middleware will hash this automatically!
-        role,
-        isVerified: true,
-        profileImage: profileImageUrl,
-        mpin,     // Schema's pre-save middleware will hash this automatically!
-        bankDetails,
-        kycDocument: kycDocumentUrl,
-        kycStatus,
-        walletBalance: role === 'student' ? 10000 : 0,
-      });
-
-      // Notify all sub-admins if KYC document is uploaded (excluding super admin per rules)
-      if (user.kycStatus === 'pending') {
-        try {
-          const admins = await User.find({ role: 'subadmin' });
-          for (const admin of admins) {
-            await Notification.create({
-              recipient: admin._id,
-              title: `New ${user.role === 'student' ? 'Student' : 'Vendor'} KYC Uploaded`,
-              message: `${user.name} has registered and uploaded a KYC document for verification.`,
-              type: 'kyc',
-            });
-          }
-        } catch (notifErr) {
-          console.error('Failed to notify admins of new KYC document:', notifErr);
-        }
-      }
-
-      // Generate actual login session token
-      const sessionToken = generateToken(user._id);
-
-      res.status(201).json({
-        success: true,
-        message: 'Registration completed successfully!',
-        token: sessionToken,
-        user: await formatUserResponse(user),
-      });
-    } catch (err) {
-      console.error(err);
-      res.status(500).json({ success: false, error: 'Failed to complete profile registration. Server error.' });
-    }
-  }
-);
 
 // @desc    Password Login
 // @route   POST /api/auth/login
 router.post('/login', async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const email = textField(req.body.email);
+    const { password } = req.body;
 
-    if (!email || !password) {
+    if (!email || typeof password !== 'string' || !password) {
       return res.status(400).json({ success: false, error: 'Please provide email and password' });
     }
 
-    const user = await User.findOne({ email }).select('+password');
+    const user = await User.findOne({ email }).select('+password') ||
+      await User.findOne({ email: email.toLowerCase() }).select('+password');
     if (!user) {
       return res.status(401).json({ success: false, error: 'Invalid credentials' });
-    }
-
-    if (!user.isVerified) {
-      return res.status(401).json({ success: false, error: 'Account not verified. Please register or verify OTP.' });
     }
 
     if (user.status === 'suspended') {
@@ -368,7 +141,7 @@ router.post('/login', async (req, res) => {
       return res.status(401).json({ success: false, error: 'Invalid credentials' });
     }
 
-    const token = generateToken(user._id);
+    const token = generateToken(user);
 
     res.status(200).json({
       success: true,
@@ -380,51 +153,6 @@ router.post('/login', async (req, res) => {
     res.status(500).json({ success: false, error: 'Login failed. Server error.' });
   }
 });
-
-// @desc    MPIN Login (Students only)
-// @route   POST /api/auth/login-mpin
-router.post('/login-mpin', async (req, res) => {
-  try {
-    const { email, mpin } = req.body;
-
-    if (!email || !mpin) {
-      return res.status(400).json({ success: false, error: 'Please provide email and MPIN' });
-    }
-
-    const user = await User.findOne({ email }).select('+mpin');
-    if (!user) {
-      return res.status(401).json({ success: false, error: 'Invalid credentials' });
-    }
-
-    if (user.role !== 'student' && user.role !== 'vendor') {
-      return res.status(403).json({ success: false, error: 'MPIN login is only available for students and vendors' });
-    }
-
-    if (user.status === 'suspended') {
-      return res.status(403).json({ success: false, error: 'Your account has been suspended.' });
-    }
-
-    const isMatch = await user.matchMpin(mpin);
-    if (!isMatch) {
-      return res.status(401).json({ success: false, error: 'Invalid MPIN' });
-    }
-
-    const token = generateToken(user._id);
-
-    res.status(200).json({
-      success: true,
-      token,
-      user: await formatUserResponse(user),
-    });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ success: false, error: 'MPIN Login failed. Server error.' });
-  }
-});
-
-/* ==========================================================================
-   WEBAUTHN (BIOMETRICS) AUTHENTICATION ENDPOINTS
-   ========================================================================== */
 
 // @desc    Generate WebAuthn Registration Options
 // @route   POST /api/auth/webauthn/register-options
@@ -482,7 +210,7 @@ router.post('/webauthn/register-options', protect, async (req, res) => {
 // @route   POST /api/auth/webauthn/register-verify
 router.post('/webauthn/register-verify', protect, async (req, res) => {
   try {
-    const { credentialResponse, mock } = req.body;
+    const { credentialResponse } = req.body;
     const user = await User.findById(req.user.id);
 
     if (!user) {
@@ -492,18 +220,6 @@ router.post('/webauthn/register-verify', protect, async (req, res) => {
     // Check if challenge exists
     if (!user.currentChallenge) {
       return res.status(400).json({ success: false, error: 'WebAuthn registration was not initiated' });
-    }
-
-    // Mock Fallback validation (Useful for non-biometric environments and tests)
-    if (mock) {
-      user.webauthnCredentials.push({
-        credentialId: credentialResponse.id || 'mock_credential_id_' + Date.now(),
-        publicKey: 'mock_public_key_base64_data',
-        prevCounter: 0,
-      });
-      user.currentChallenge = undefined;
-      await user.save();
-      return res.json({ success: true, message: 'Mock Biometric Auth Registered successfully!' });
     }
 
     // In production, we verify using the fido2-lib
@@ -598,7 +314,7 @@ router.post('/webauthn/login-options', async (req, res) => {
 // @route   POST /api/auth/webauthn/login-verify
 router.post('/webauthn/login-verify', async (req, res) => {
   try {
-    const { email, credentialResponse, mock } = req.body;
+    const { email, credentialResponse } = req.body;
 
     const user = await User.findOne({ email }).select('+password');
     if (!user) {
@@ -607,19 +323,6 @@ router.post('/webauthn/login-verify', async (req, res) => {
 
     if (!user.currentChallenge) {
       return res.status(400).json({ success: false, error: 'Biometric login was not initiated' });
-    }
-
-    // Mock validation handler
-    if (mock) {
-      user.currentChallenge = undefined;
-      await user.save();
-
-      const token = generateToken(user._id);
-      return res.json({
-        success: true,
-        token,
-        user: await formatUserResponse(user),
-      });
     }
 
     // Verify via Fido2
@@ -650,7 +353,7 @@ router.post('/webauthn/login-verify', async (req, res) => {
       user.currentChallenge = undefined;
       await user.save();
 
-      const token = generateToken(user._id);
+      const token = generateToken(user);
 
       res.status(200).json({
         success: true,
@@ -670,6 +373,7 @@ router.post('/webauthn/login-verify', async (req, res) => {
 // @desc    Get Current User Details
 // @route   GET /api/auth/me
 router.get('/me', protect, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
   try {
     const user = await User.findById(req.user.id);
     if (!user) {
@@ -685,88 +389,88 @@ router.get('/me', protect, async (req, res) => {
   }
 });
 
-// @desc    Forgot Password - request OTP
-// @route   POST /api/auth/forgot-password
-router.post('/forgot-password', async (req, res) => {
+const resetDigest = token => crypto.createHash('sha256').update(token).digest('hex');
+
+function passwordResetUrl() {
+  const configured = process.env.PUBLIC_BASE_URL ||
+    (process.env.NODE_ENV !== 'production' && `http://localhost:${process.env.PORT || 5000}`);
   try {
-    const { email } = req.body;
-    if (!email) {
-      return res.status(400).json({ success: false, error: 'Please provide your email address' });
+    const base = new URL(configured);
+    if (base.username || base.password) return null;
+    if (base.protocol !== 'https:' && (process.env.NODE_ENV === 'production' || base.protocol !== 'http:')) return null;
+    return new URL('/account/password.html', base);
+  } catch {
+    return null;
+  }
+}
+
+// Email a reset link. Keep the response the same for registered and unknown addresses.
+router.post('/forgot-password', async (req, res, next) => {
+  try {
+    const email = textField(req.body.email).toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
+      return res.status(400).json({ success: false, error: 'Enter a valid email address.' });
+    }
+    const url = passwordResetUrl();
+    if (!url) return res.status(503).json({ success: false, error: 'Password recovery is temporarily unavailable.' });
+
+    const token = crypto.randomBytes(32).toString('base64url');
+    const now = new Date();
+    const digest = resetDigest(token);
+    const user = await User.findOneAndUpdate(
+      { email, $or: [
+        { 'passwordReset.requestedAt': { $exists: false } },
+        { 'passwordReset.requestedAt': { $lte: new Date(now.getTime() - 60_000) } },
+      ] },
+      { $set: { passwordReset: { digest, requestedAt: now, expiresAt: new Date(now.getTime() + 30 * 60_000) } } },
+      { new: true }
+    ).collation({ locale: 'en', strength: 2 }).select('email');
+
+    if (user) {
+      url.hash = token;
+      try {
+        await sendEmail({
+          to: user.email,
+          subject: 'Reset your Campus Pay password',
+          html: `<p><a href="${url.href}">Reset your Campus Pay password</a>. The link expires in 30 minutes.</p><p>If you did not request this, you can ignore this email.</p>`,
+          text: `Reset your Campus Pay password: ${url.href} (expires in 30 minutes).`,
+        });
+      } catch {
+        await User.updateOne({ _id: user.id, 'passwordReset.digest': digest }, { $unset: { passwordReset: '' } });
+        console.error('Password reset email could not be sent.');
+      }
     }
 
-    const user = await User.findOne({ email });
-    if (!user) {
-      return res.status(404).json({ success: false, error: 'No user account found with this email' });
-    }
-
-    // Generate 6-digit OTP
-    const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
-    const otpExpires = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes from now
-
-    user.otp = {
-      code: otpCode,
-      expiresAt: otpExpires,
-    };
-    await user.save();
-
-    // Print to console in dev mode
-    console.log(`\n[DEV ONLY] Password Reset OTP Code for ${email}: ${otpCode}\n`);
-
-    // Send email
-    const emailHtml = `
-      <p>Dear ${user.name},</p>
-      <p>You requested to reset your password. Please use the following verification OTP code:</p>
-      <h2 style="color: #4F46E5;">${otpCode}</h2>
-      <p>This code is valid for 10 minutes. If you did not request this, please secure your account.</p>
-      <p>Thanks,<br/>CAMPUS-PAY Team</p>
-    `;
-
-    await sendEmail({
-      to: email,
-      subject: `Reset Password Verification Code: ${otpCode}`,
-      html: emailHtml,
-      text: `Your reset password OTP code is ${otpCode}. It is valid for 10 minutes.`,
-    });
-
-    res.json({ success: true, message: 'Password reset OTP code sent to your email.' });
+    res.json({ success: true, message: 'If an account matches that email, we’ll send a password reset link.' });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ success: false, error: 'Failed to process request. Server error.' });
+    next(err);
   }
 });
 
-// @desc    Reset Password - verify OTP & update password
-// @route   POST /api/auth/reset-password
-router.post('/reset-password', async (req, res) => {
+router.post('/reset-password', async (req, res, next) => {
   try {
-    const { email, otp, newPassword } = req.body;
-    if (!email || !otp || !newPassword) {
-      return res.status(400).json({ success: false, error: 'Please provide all details (email, OTP, new password)' });
+    const { token, newPassword } = req.body;
+    if (typeof token !== 'string' || !/^[a-zA-Z0-9_-]{43}$/.test(token)) {
+      return res.status(400).json({ success: false, error: 'This reset link is invalid or expired.' });
+    }
+    if (typeof newPassword !== 'string' || newPassword.length < 8 || Buffer.byteLength(newPassword, 'utf8') > 72) {
+      return res.status(400).json({ success: false, error: 'Use a password with at least 8 characters and at most 72 bytes.' });
     }
 
-    if (newPassword.length < 6) {
-      return res.status(400).json({ success: false, error: 'New password must be at least 6 characters' });
-    }
+    const digest = resetDigest(token);
+    const lookup = { 'passwordReset.digest': digest };
+    const user = await User.exists({ ...lookup, 'passwordReset.expiresAt': { $gt: new Date() } });
+    if (!user) return res.status(400).json({ success: false, error: 'This reset link is invalid or expired.' });
 
-    const user = await User.findOne({ email }).select('+password');
-    if (!user) {
-      return res.status(404).json({ success: false, error: 'User not found' });
-    }
-
-    // Verify OTP
-    if (!user.otp || user.otp.code !== otp || new Date() > user.otp.expiresAt) {
-      return res.status(400).json({ success: false, error: 'Invalid or expired OTP verification code' });
-    }
-
-    // Update password
-    user.password = newPassword; // Pre-save hook will hash this automatically!
-    user.otp = undefined; // Clear OTP
-    await user.save();
-
-    res.json({ success: true, message: 'Password reset successful! You can now log in with your new password.' });
+    const password = await bcrypt.hash(newPassword, 10);
+    const result = await User.updateOne(
+      { ...lookup, _id: user._id, 'passwordReset.expiresAt': { $gt: new Date() } },
+      { $set: { password }, $inc: { sessionVersion: 1 }, $unset: { passwordReset: '' } }
+    );
+    if (!result.modifiedCount) return res.status(400).json({ success: false, error: 'This reset link is invalid or expired.' });
+    res.json({ success: true });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ success: false, error: 'Failed to reset password. Server error.' });
+    next(err);
   }
 });
 

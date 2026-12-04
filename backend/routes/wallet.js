@@ -1,142 +1,175 @@
 const express = require('express');
 const router = express.Router();
 const User = require('../models/User');
+const upload = require('../middleware/upload');
 const Transaction = require('../models/Transaction');
 const Notification = require('../models/Notification');
 const { protect, authorize } = require('../middleware/auth');
 
-// @desc    Send money to another student or pay a vendor
-// @route   POST /api/wallet/transfer
-// @access  Private (Student)
-router.post('/transfer', protect, authorize('student'), async (req, res) => {
+const mongoose = require('mongoose');
+const Bill = require('../models/Bill');
+const InstituteFund = require('../models/InstituteFund');
+const { getInstituteFund } = require('../utils/fund');
+const { notifyKycReviewers } = require('../utils/kyc');
+const { statementWriter } = require('../utils/statement');
+const { getStudentFeeTotal } = require('../utils/fees');
+const { toPaise, paymentError, validId, balanceAtLeast, adjustBalance } = require('../utils/payment');
+
+router.get('/bills/:id', protect, authorize('student', 'vendor'), async (req, res, next) => {
   try {
-    const { receiverEmail, amount, description, mpin } = req.body;
-    const parsedAmount = parseFloat(amount);
+    if (!validId(req.params.id)) throw paymentError(404, 'Bill not found.');
+    const query = { _id: req.params.id };
+    if (req.user.role === 'vendor') query.vendor = req.user.id;
+    const bill = await Bill.findOne(query).populate('vendor', 'name email');
+    if (!bill || !bill.vendor) throw paymentError(404, 'Bill not found.');
+    res.json({ success: true, bill: {
+      ...bill.toSummary(), vendorName: bill.vendor.name, vendorEmail: bill.vendor.email,
+    } });
+  } catch (err) {
+    next(err);
+  }
+});
 
-    if (isNaN(parsedAmount) || parsedAmount <= 0) {
-      return res.status(400).json({ success: false, error: 'Please enter a valid positive amount' });
+router.post('/transfer', protect, authorize('student'), async (req, res, next) => {
+  try {
+    const { receiverEmail, amount, description, mpin, billId, requestId } = req.body;
+    const amountPaise = billId ? null : toPaise(amount);
+    if (billId ? !validId(billId) : !amountPaise || typeof receiverEmail !== 'string') {
+      throw paymentError(400, 'Enter a valid vendor and amount, or scan a bill QR.');
     }
-
-    if (!mpin) {
-      return res.status(400).json({ success: false, error: 'Please provide security MPIN' });
+    if (requestId !== undefined && (typeof requestId !== 'string' || !/^[a-zA-Z0-9-]{1,80}$/.test(requestId))) {
+      throw paymentError(400, 'Invalid payment request ID.');
     }
+    if (req.user.status === 'frozen') throw paymentError(403, 'Your wallet has been frozen.');
+    if (req.user.kycStatus !== 'approved') throw paymentError(403, 'Your student ID must be approved before you can pay.');
 
-    if (req.user.status === 'frozen') {
-      return res.status(403).json({ success: false, error: 'Your wallet has been frozen. You cannot make payments.' });
-    }
-
-    if (req.user.kycStatus !== 'approved') {
-      return res.status(403).json({
-        success: false,
-        error: `Transaction blocked. Your KYC status is: ${req.user.kycStatus.toUpperCase()}. You must wait for Admin to verify your Student ID card.`,
-      });
-    }
-
-    // Verify MPIN
     const sender = await User.findById(req.user.id).select('+mpin');
-    if (!sender) {
-      return res.status(404).json({ success: false, error: 'Sender user not found' });
+    if (typeof mpin !== 'string' || !await sender?.matchMpin(mpin)) {
+      throw paymentError(401, 'Incorrect security MPIN.');
     }
+    const institute = await getInstituteFund();
+    const result = await mongoose.connection.transaction(async session => {
+      if (requestId) {
+        const existing = await Transaction.findOne({ sender: sender.id, requestId }).session(session);
+        if (existing) return { transaction: existing };
+      }
 
-    const isMpinValid = await sender.matchMpin(mpin);
-    if (!isMpinValid) {
-      return res.status(401).json({ success: false, error: 'Incorrect security MPIN' });
-    }
+      const bill = billId ? await Bill.findById(billId).session(session) : null;
+      if (billId && !bill) throw paymentError(404, 'Bill not found.');
+      if (bill?.payment) {
+        const existing = await Transaction.findById(bill.payment).session(session);
+        if (existing?.sender.equals(sender._id)) return { transaction: existing };
+        throw paymentError(409, 'This bill has already been paid.');
+      }
+      if (bill?.canceledAt) throw paymentError(410, 'This bill was canceled.');
+      if (bill && bill.expiresAt <= new Date()) throw paymentError(410, 'This bill has expired.');
 
-    // Find receiver
-    const receiver = await User.findOne({ email: receiverEmail });
-    if (!receiver) {
-      return res.status(404).json({ success: false, error: 'Receiver email account not found' });
-    }
+      const receiver = await User.findOne({
+        ...(bill ? { _id: bill.vendor } : { email: receiverEmail.trim() }),
+        role: 'vendor',
+        kycStatus: 'approved',
+        status: 'active',
+      }).session(session);
+      if (!receiver) throw paymentError(400, 'An active, verified vendor is required.');
 
-    if (receiver.role !== 'vendor') {
-      return res.status(400).json({
-        success: false,
-        error: 'Direct wallet transfers from students are restricted exclusively to approved canteen vendors. Student-to-student transfers are not allowed.',
+      const paise = bill ? toPaise(bill.amount) : amountPaise;
+      const rupees = paise / 100;
+      const transaction = new Transaction({
+        sender: sender.id, receiver: receiver.id, amount: rupees, type: 'pay',
+        description: bill?.description || (typeof description === 'string' && description.trim().slice(0, 250)) || `Payment to ${receiver.name}`,
+        feeAdjustmentPaise: paise, bill: bill?._id, requestId,
       });
+
+      if (bill) {
+        const claimed = await Bill.updateOne(
+          { _id: bill.id, payment: null, canceledAt: null, expiresAt: { $gt: new Date() } },
+          { $set: { payment: transaction._id } }, { session }
+        );
+        if (!claimed.modifiedCount) throw paymentError(409, 'This bill is no longer available.');
+      }
+      const fund = await InstituteFund.findOneAndUpdate(
+        { _id: institute.id, ...balanceAtLeast('balance', rupees) },
+        adjustBalance({ balance: -rupees }), { new: true, session }
+      );
+      if (!fund) throw paymentError(400, 'Insufficient institute balance.');
+      await User.updateOne({ _id: receiver.id }, adjustBalance({ walletBalance: rupees, totalEarnings: rupees }), { session });
+      await transaction.save({ session });
+      return { transaction, balance: fund.balance, vendorName: receiver.name };
+    });
+
+    if (result.vendorName) {
+      await Notification.create([
+        { recipient: result.transaction.receiver, title: 'Payment received', message: `You received ₹${result.transaction.amount} from ${sender.name}.`, type: 'transaction' },
+        { recipient: sender.id, title: 'Payment sent', message: `₹${result.transaction.amount} paid to ${result.vendorName} and added to your campus fees.`, type: 'transaction' },
+      ]).catch(err => console.error('Failed to save payment notifications:', err.message));
     }
+    res.json({ success: true, transaction: result.transaction, balance: result.balance });
+  } catch (err) {
+    next(err);
+  }
+});
 
-    if (receiver._id.toString() === req.user.id.toString()) {
-      return res.status(400).json({ success: false, error: 'Cannot transfer funds to yourself' });
+router.get('/fees', protect, authorize('student'), async (req, res, next) => {
+  try {
+    const totalPaise = await getStudentFeeTotal(req.user._id);
+    res.json({ success: true, totalPaise });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/statement.pdf', protect, authorize('student'), async (req, res, next) => {
+  try {
+    const totalPaise = await getStudentFeeTotal(req.user._id);
+    const rows = Transaction.find({
+      $or: [{ sender: req.user._id }, { receiver: req.user._id }],
+    })
+      .populate('sender receiver', 'name')
+      .sort({ createdAt: -1, _id: -1 })
+      .lean()
+      .cursor();
+    const statement = statementWriter(req.user, totalPaise);
+    res.set({
+      'Cache-Control': 'private, no-store',
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': 'attachment; filename="CampusPay-statement.pdf"',
+    });
+    res.once('close', () => { rows.close().catch(() => {}); });
+    statement.doc.on('error', err => res.destroy(err));
+    statement.doc.pipe(res);
+    let empty = true;
+    for await (const row of rows) {
+      if (res.destroyed) return;
+      statement.write(row);
+      empty = false;
     }
+    if (!res.destroyed) statement.end(empty);
+  } catch (err) {
+    if (res.headersSent) res.destroy(err);
+    else next(err);
+  }
+});
 
-    if (receiver.status === 'suspended') {
-      return res.status(400).json({ success: false, error: 'Receiver account has been suspended' });
-    }
-
-    // Deduct from central Institute Fund atomically
-    const { getInstituteFund } = require('../utils/fund');
-    const fund = await getInstituteFund();
-
-    if (fund.balance < parsedAmount) {
-      return res.status(400).json({ success: false, error: 'Insufficient Institute Balance' });
-    }
-
-    const InstituteFund = require('../models/InstituteFund');
-    const fundUpdate = await InstituteFund.findOneAndUpdate(
-      { _id: fund._id, balance: { $gte: parsedAmount } },
-      { $inc: { balance: -parsedAmount } },
+router.post('/kyc-upload', protect, authorize('student'), upload.single('kycDocument'), async (req, res, next) => {
+  try {
+    if (!req.file) throw paymentError(400, 'Select a student ID to upload.');
+    const kycDocument = req.file.path?.startsWith('http') ? req.file.path : `/uploads/${req.file.filename}`;
+    const updated = await User.findOneAndUpdate(
+      { _id: req.user.id, $or: [
+        { kycStatus: 'rejected' },
+        { kycStatus: 'pending', kycDocument: { $in: ['', null] } },
+      ] },
+      {
+        $set: { kycStatus: 'pending', kycDocument, kycVerifiedBy: null, kycSubmittedAt: new Date(), kycRejectionReason: '' },
+        $unset: { kycReviewedAt: '' },
+      },
       { new: true }
     );
-
-    if (!fundUpdate) {
-      return res.status(400).json({ success: false, error: 'Insufficient Institute Balance' });
-    }
-
-    // Determine type (transfer to student or payment to vendor)
-    const isVendor = receiver.role === 'vendor';
-    const txnType = isVendor ? 'pay' : 'send';
-
-    // Credit receiver atomically
-    if (isVendor) {
-      // Vendor gets credited to totalEarnings and walletBalance
-      await User.findByIdAndUpdate(receiver._id, {
-        $inc: { walletBalance: parsedAmount, totalEarnings: parsedAmount },
-      });
-    } else {
-      await User.findByIdAndUpdate(receiver._id, {
-        $inc: { walletBalance: parsedAmount },
-      });
-    }
-
-    // Create transaction log
-    const transaction = await Transaction.create({
-      sender: req.user.id,
-      receiver: receiver._id,
-      amount: parsedAmount,
-      type: txnType,
-      status: 'success',
-      description: description || (isVendor ? `Scan & Pay to ${receiver.name}` : `Transfer to ${receiver.name}`),
-    });
-
-    // Create notifications for sender and receiver
-    try {
-      await Notification.create({
-        recipient: receiver._id,
-        title: isVendor ? 'Payment Received' : 'Fund Received',
-        message: `You received ₹${parsedAmount} from ${req.user.name}.`,
-        type: 'transaction',
-      });
-
-      await Notification.create({
-        recipient: req.user.id,
-        title: isVendor ? 'Payment Sent' : 'Fund Transferred',
-        message: `Successfully sent ₹${parsedAmount} to ${receiver.name}.`,
-        type: 'transaction',
-      });
-    } catch (notifErr) {
-      console.error('Failed to create transaction notifications:', notifErr);
-    }
-
-    res.status(200).json({
-      success: true,
-      message: `Successfully transferred ₹${parsedAmount} to ${receiver.name}`,
-      balance: fundUpdate.balance,
-      transaction,
-    });
+    if (!updated) throw paymentError(409, 'Your student ID is already under review or approved.');
+    await notifyKycReviewers(updated);
+    res.json({ success: true });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ success: false, error: 'Transaction failed. Server error.' });
+    next(err);
   }
 });
 
@@ -145,8 +178,8 @@ router.post('/transfer', protect, authorize('student'), async (req, res) => {
 // @access  Private (Student/Vendor/Admin)
 router.get('/history', protect, async (req, res) => {
   try {
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 10;
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 10));
     const skip = (page - 1) * limit;
 
     const search = req.query.search;
@@ -169,6 +202,11 @@ router.get('/history', protect, async (req, res) => {
       };
     }
 
+    if (req.user.role === 'vendor') {
+      if (req.query.category === 'sales') query.type = { $in: ['pay', 'refund'] };
+      if (req.query.category === 'payouts') query.type = 'redeem';
+    }
+
     if (search) {
       // Find users whose name or email matches search (case-insensitive)
       const matchingUsers = await User.find({
@@ -181,8 +219,9 @@ router.get('/history', protect, async (req, res) => {
 
       // If we already have a restriction, we intersect it
       if (query.$or) {
-        const originalOr = query.$or;
+        const { $or: originalOr, ...filters } = query;
         query = {
+          ...filters,
           $and: [
             { $or: originalOr },
             {
@@ -203,13 +242,16 @@ router.get('/history', protect, async (req, res) => {
       }
     }
 
-    const total = await Transaction.countDocuments(query);
-    const transactions = await Transaction.find(query)
-      .populate('sender', 'name email role profileImage')
-      .populate('receiver', 'name email role profileImage')
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(limit);
+    const [total, transactions] = await Promise.all([
+      Transaction.countDocuments(query),
+      Transaction.find(query)
+        .populate('sender', 'name email role profileImage')
+        .populate('receiver', 'name email role profileImage')
+        .sort({ createdAt: -1, _id: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+    ]);
 
     res.status(200).json({
       success: true,

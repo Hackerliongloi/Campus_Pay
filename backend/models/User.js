@@ -12,7 +12,7 @@ const UserSchema = new mongoose.Schema({
     required: [true, 'Please add an email'],
     unique: true,
     match: [
-      /^\w+([\.-]?\w+)*@\w+([\.-]?\w+)*(\.\w{2,3})+$/,
+      /^[^\s@]+@[^\s@]+\.[^\s@]+$/,
       'Please add a valid email',
     ],
   },
@@ -27,6 +27,7 @@ const UserSchema = new mongoose.Schema({
     enum: ['student', 'vendor', 'admin', 'subadmin'],
     default: 'student',
   },
+  sessionVersion: { type: Number, default: 0 },
   isVerified: {
     type: Boolean,
     default: false,
@@ -61,6 +62,9 @@ const UserSchema = new mongoose.Schema({
     type: String,
     default: '',
   },
+  kycSubmittedAt: Date,
+  kycReviewedAt: Date,
+  kycRejectionReason: { type: String, default: '' },
   kycVerifiedBy: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',
@@ -76,10 +80,13 @@ const UserSchema = new mongoose.Schema({
     default: 0,
   },
 
-  // OTP details for Signup/Verification
-  otp: {
-    code: { type: String },
-    expiresAt: { type: Date },
+  passwordReset: {
+    type: new mongoose.Schema({
+      digest: String,
+      requestedAt: Date,
+      expiresAt: Date,
+    }, { _id: false }),
+    select: false,
   },
 
   // WebAuthn Biometric details
@@ -97,6 +104,8 @@ const UserSchema = new mongoose.Schema({
 }, {
   timestamps: true,
 });
+
+UserSchema.index({ 'passwordReset.digest': 1 }, { sparse: true });
 
 // Hash password before saving
 UserSchema.pre('save', async function (next) {
