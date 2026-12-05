@@ -2,8 +2,9 @@ const express = require('express');
 const jwt = require('jsonwebtoken');
 const path = require('node:path');
 const User = require('../models/User');
-const { protect, authorize, adminAudience } = require('../middleware/auth');
+const { protect, authorize, adminAudience, staffRoles } = require('../middleware/auth');
 const admin = require('./admin');
+const notifications = require('./notification');
 
 const router = express.Router();
 const cookieName = 'campus_pay_admin';
@@ -15,6 +16,7 @@ const cookieOptions = {
 };
 const sessionAge = 2 * 60 * 60;
 const assets = path.join(__dirname, '..', 'admin-web');
+const staffAccount = user => ({ name: user.name, email: user.email, role: user.role });
 
 router.use((req, res, next) => {
   res.set('Cache-Control', 'no-store');
@@ -33,12 +35,12 @@ router.post('/session', async (req, res, next) => {
     const { email, password } = req.body || {};
     if (typeof email !== 'string' || !email.trim() || typeof password !== 'string' ||
         !password || Buffer.byteLength(password, 'utf8') > 72) {
-      return res.status(400).json({ success: false, error: 'Enter your administrator email and password.' });
+      return res.status(400).json({ success: false, error: 'Enter your staff email and password.' });
     }
     const normalized = email.trim().toLowerCase();
-    const user = await User.findOne({ role: 'admin', status: 'active', email: { $in: [email.trim(), normalized] } }).select('+password');
+    const user = await User.findOne({ role: { $in: staffRoles }, status: 'active', email: { $in: [email.trim(), normalized] } }).select('+password');
     if (!user || !await user.matchPassword(password)) {
-      return res.status(401).json({ success: false, error: 'Invalid administrator credentials.' });
+      return res.status(401).json({ success: false, error: 'Invalid staff credentials.' });
     }
     if (cookieOptions.secure && !process.env.JWT_SECRET) {
       return res.status(503).json({ success: false, error: 'The administrator website is not configured.' });
@@ -49,7 +51,7 @@ router.post('/session', async (req, res, next) => {
       { audience: adminAudience, expiresIn: sessionAge }
     );
     res.cookie(cookieName, token, { ...cookieOptions, maxAge: sessionAge * 1000 });
-    res.json({ success: true, user: { name: user.name, email: user.email } });
+    res.json({ success: true, user: staffAccount(user) });
   } catch (err) {
     next(err);
   }
@@ -68,10 +70,11 @@ function useAdminCookie(req, _res, next) {
   next();
 }
 
-router.get('/session', useAdminCookie, protect, authorize('admin'), (req, res) => {
-  res.json({ success: true, user: { name: req.user.name, email: req.user.email } });
+router.get('/session', useAdminCookie, protect, authorize(...staffRoles), (req, res) => {
+  res.json({ success: true, user: staffAccount(req.user) });
 });
 router.use('/api', useAdminCookie, admin);
+router.use('/inbox', useAdminCookie, notifications);
 router.get('/', (req, res) => {
   if (!req.originalUrl.split('?')[0].endsWith('/')) return res.redirect(302, '/admin/');
   res.sendFile(path.join(assets, 'index.html'));

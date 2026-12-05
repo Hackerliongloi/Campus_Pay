@@ -3,6 +3,10 @@ const User = require('../models/User');
 
 const adminAudience = 'campus-pay-admin';
 exports.adminAudience = adminAudience;
+const staffRoles = ['admin', 'subadmin'];
+exports.staffRoles = staffRoles;
+const staffWebRequired = { success: false, code: 'STAFF_WEB_REQUIRED', error: 'Use the Campus Pay staff website to sign in.' };
+exports.staffWebRequired = staffWebRequired;
 
 // Protect routes
 exports.protect = async (req, res, next) => {
@@ -40,8 +44,11 @@ exports.protect = async (req, res, next) => {
       return res.status(401).json({ success: false, error: 'Session expired. Please sign in again.' });
     }
 
-    if (req.adminWebSession && (req.user.role !== 'admin' || req.user.status !== 'active')) {
-      return res.status(403).json({ success: false, error: 'An active administrator account is required.' });
+    if (req.adminWebSession && (!staffRoles.includes(req.user.role) || req.user.status !== 'active')) {
+      return res.status(403).json({ success: false, error: 'An active staff account is required.' });
+    }
+    if (!req.adminWebSession && staffRoles.includes(req.user.role)) {
+      return res.status(403).json(staffWebRequired);
     }
     if (req.user.status === 'suspended') {
       return res.status(403).json({ success: false, error: 'Your account has been suspended' });

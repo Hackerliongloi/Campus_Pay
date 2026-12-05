@@ -162,9 +162,9 @@ router.post('/subadmins', authorize('admin'), async (req, res) => {
       return res.status(400).json({ success: false, error: 'Use a password with at least 8 characters and at most 72 bytes.' });
     }
 
-    const exists = await User.findOne({ email });
+    const exists = await User.exists({ email }).collation({ locale: 'en', strength: 2 });
     if (exists) {
-      return res.status(400).json({ success: false, error: 'Email already registered' });
+      return res.status(409).json({ success: false, error: 'Email already registered' });
     }
 
     const subadmin = await User.create({
@@ -187,6 +187,7 @@ router.post('/subadmins', authorize('admin'), async (req, res) => {
       },
     });
   } catch (err) {
+    if (err.code === 11000) return res.status(409).json({ success: false, error: 'Email already registered' });
     console.error(err);
     res.status(500).json({ success: false, error: 'Failed to create sub-admin' });
   }

@@ -11,6 +11,17 @@ const routes = {
   team: ['Sub-admins', 'Manage student services staff and their access.', '/users?role=subadmin'],
   notices: ['Notifications', 'Review notifications sent through Campus Pay.', '/notifications'],
 };
+const subadminRoutes = {
+  overview: ['Overview', 'Review student IDs, answer support tickets, and check canteen fee charges.', '/analytics'],
+  treasury: ['Treasury', 'View the institute balance and funding history.', '/institute-funds/history'],
+  directory: ['Students', 'Find student accounts and review their status and canteen fee charges.', '/users'],
+  reviews: ['ID reviews', 'Review submitted student identity documents.', '/users'],
+  support: ['Support', 'Reply to student tickets and view past resolutions.', '/complaints'],
+  notices: ['Notifications', 'View updates assigned to your account.', '/inbox'],
+};
+const isAdmin = () => user?.role === 'admin';
+const accessibleRoutes = () => isAdmin() ? routes : subadminRoutes;
+const usesServerPaging = () => !isAdmin() && ['directory', 'reviews'].includes(page);
 const labels = {
   add_institute_funds: 'Treasury addition', redeem: 'Bank payout', pay: 'Payment', refund: 'Refund',
   add: 'Balance addition', send: 'Transfer', kyc: 'Identity review', system: 'System', complaint: 'Support',
@@ -74,12 +85,12 @@ function login(message = '') {
     <main class="login" id="workspace">
       <section class="login-brand">
         <div class="brand"><span class="brand-mark">CP</span> Campus Pay</div>
-        <h1>Campus Pay Admin</h1>
-        <p>Manage institute funds, vendor payouts, identity reviews, and student services.</p>
+        <h1>Campus Pay Staff</h1>
+        <p>Sign in with the staff credentials assigned to you.</p>
       </section>
       <section class="login-form">
         <form class="card stack" id="sign-in">
-          <h2>Administrator sign-in</h2>
+          <h2>Staff sign-in</h2>
           <label>Email address<input name="email" type="email" autocomplete="username" required></label>
           <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
           <p role="alert" class="message error" data-error>${h(message)}</p>
@@ -109,8 +120,8 @@ function enter(account) {
   user = account;
   app.innerHTML = `<div class="shell">
     <aside class="sidebar">
-      <div class="brand"><span class="brand-mark">CP</span><div>Campus Pay<small>Administration</small></div></div>
-      <nav aria-label="Administrator sections">${Object.entries(routes).map(([key, [title]]) =>
+      <div class="brand"><span class="brand-mark">CP</span><div>Campus Pay<small>${isAdmin() ? 'Administrator' : 'Sub-admin'}</small></div></div>
+      <nav aria-label="Staff sections">${Object.entries(accessibleRoutes()).map(([key, [title]]) =>
         `<a href="#${key}" data-route="${key}">${title}</a>`).join('')}</nav>
       <div class="account"><strong>${h(account.name)}</strong>${button('Sign out', 'sign-out')}</div>
     </aside>
@@ -122,16 +133,18 @@ function enter(account) {
 async function checkSession() {
   try {
     const account = await request('session');
-    if (!user) enter(account.user);
+    if (!user || account.user.role !== user.role) enter(account.user);
   } catch {
-    login(user ? 'Your administrator session has ended. Please sign in again.' : '');
+    login(user ? 'Your staff session has ended. Please sign in again.' : '');
   }
 }
 
 async function load(navigate = false) {
   if (!user) return;
   const route = location.hash.slice(1);
-  const next = Object.hasOwn(routes, route) ? route : 'overview';
+  const allowed = accessibleRoutes();
+  const next = Object.hasOwn(allowed, route) ? route : 'overview';
+  if (next !== route && Object.hasOwn(routes, route)) history.replaceState(null, '', '#overview');
   if (page !== next || navigate) {
     page = next;
     query = '';
@@ -144,15 +157,21 @@ async function load(navigate = false) {
     if (link.dataset.route === page) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   });
-  const [title, description, endpoint] = routes[page];
-  document.title = `${title} | Campus Pay Admin`;
+  const [title, description, endpoint] = allowed[page];
+  document.title = `${title} | Campus Pay Staff`;
   const content = app.querySelector('#workspace');
   content.innerHTML = `<header class="page-head"><div><h1>${title}</h1><p class="muted">${description}</p></div>${button('Refresh', 'refresh')}</header>
     <p id="notice" class="message" role="status">${h(notice)}</p>
     <div id="content" class="stack" aria-busy="true"><p class="card" role="status">Loading…</p></div>`;
   notice = '';
   try {
-    const result = await api(endpoint);
+    const params = new URLSearchParams();
+    if (usesServerPaging()) {
+      params.set('view', page);
+      params.set('page', listPage);
+      if (query) params.set('search', query);
+    }
+    const result = endpoint === '/inbox' ? await request('inbox') : await api(endpoint + (params.size ? '?' + params : ''));
     if (version !== loadVersion) return;
     data = result;
     render();
@@ -172,13 +191,15 @@ function gridCard(title, value, route = '') {
 function table(title, headers, items, row, empty, options = {}) {
   const pageSize = 20;
   const max = Math.max(1, Math.ceil(items.length / pageSize));
-  listPage = Math.min(listPage, max);
+  if (options.paged) listPage = Math.min(listPage, max);
   const shown = options.paged ? items.slice((listPage - 1) * pageSize, listPage * pageSize) : items;
   return `<section class="card table-card">
     <header class="section-head"><h2>${h(title)}</h2>${options.action || ''}</header>
     ${shown.length ? `<div class="table-scroll" tabindex="0" aria-label="${h(title)} table">
       <table><thead><tr>${headers.map(header => `<th scope="col">${h(header)}</th>`).join('')}</tr></thead>
       <tbody>${shown.map(row).join('')}</tbody></table></div>` : `<p class="empty">${h(empty)}</p>`}
+    ${options.serverPaged && (listPage > 1 || options.hasMore) ? `<div class="section-head"><small role="status">Page ${listPage}</small><div class="actions">
+      ${listPage > 1 ? button('Previous', 'previous') : ''}${options.hasMore ? button('Next', 'next') : ''}</div></div>` : ''}
     ${options.paged && max > 1 ? `<div class="section-head"><small role="status">Page ${listPage} of ${max}</small><div class="actions">
       ${listPage > 1 ? button('Previous', 'previous') : ''}${listPage < max ? button('Next', 'next') : ''}</div></div>` : ''}
   </section>`;
@@ -202,7 +223,7 @@ function render() {
       root.innerHTML = `<div class="grid">
         ${gridCard('Institute balance', rupees(a.instituteBalance))}
         ${gridCard('Students', number.format(a.users.students), 'directory')}
-        ${gridCard('Vendor accounts', number.format(a.users.vendors), 'directory')}
+        ${isAdmin() ? gridCard('Vendor accounts', number.format(a.users.vendors), 'directory') : gridCard('IDs awaiting review', number.format(a.pendingTasks.kyc), 'reviews')}
         ${gridCard('Open tickets', number.format(a.pendingTasks.complaints), 'support')}
       </div>
       ${table('Recent transactions', ['Transaction', 'Parties', 'Amount', 'Status', 'Date'], a.recentTransactions, item => `<tr>
@@ -217,7 +238,7 @@ function render() {
       root.innerHTML = toolbar('Search funding entries') + table('Funding history', ['Entry', 'Recorded by', 'Amount', 'Date'], rows, row => `<tr>
         <td><strong>${h(row.description || 'Institute funds')}</strong><small>${h(row.transaction_id)}</small></td>
         <td>${h(row.sender?.name || 'System')}</td><td class="numeric">${rupees(row.amount)}</td><td>${formatDate(row.createdAt)}</td></tr>`,
-      'No matching funding entries.', { paged: true, action: button('Record funds', 'funds', '', 'primary') });
+      'No matching funding entries.', { paged: true, action: isAdmin() ? button('Record funds', 'funds', '', 'primary') : '' });
       break;
     }
     case 'payouts': {
@@ -233,23 +254,23 @@ function render() {
     }
     case 'directory': {
       const rows = data.users.filter(row => ['student', 'vendor'].includes(row.role) && (!filter || row.role === filter)
-        && match(query, row.name, row.email));
-      root.innerHTML = toolbar('Search by name or email', [['', 'Students and vendors'], ['student', 'Students'], ['vendor', 'Vendors']]) +
+        && (!isAdmin() || match(query, row.name, row.email)));
+      root.innerHTML = toolbar('Search by name or email', isAdmin() ? [['', 'Students and vendors'], ['student', 'Students'], ['vendor', 'Vendors']] : []) +
         table('Accounts', ['Name', 'Role', 'Access', 'Identity', 'Action'], rows, row => `<tr>
           <td>${person(row)}</td><td>${h(label(row.role))}</td><td>${badge(row.status)}</td><td>${badge(row.kycStatus)}</td>
           <td>${button('View account', 'person', row._id, 'link-button')}</td></tr>`,
-        'No matching accounts.', { paged: true });
+        'No matching accounts.', { paged: isAdmin(), serverPaged: !isAdmin(), hasMore: data.hasMore });
       break;
     }
     case 'reviews': {
       const rows = data.users.filter(row => ['student', 'vendor'].includes(row.role) && row.kycStatus === 'pending'
-        && row.kycDocument && (!filter || row.role === filter) && match(query, row.name, row.email))
+        && row.kycDocument && (!filter || row.role === filter) && (!isAdmin() || match(query, row.name, row.email)))
         .sort((first, second) => new Date(first.kycSubmittedAt || first.createdAt) - new Date(second.kycSubmittedAt || second.createdAt));
-      root.innerHTML = toolbar('Search identity submissions', [['', 'All submissions'], ['student', 'Students'], ['vendor', 'Vendors']]) +
+      root.innerHTML = toolbar('Search identity submissions', isAdmin() ? [['', 'All submissions'], ['student', 'Students'], ['vendor', 'Vendors']] : []) +
         table('Pending submissions', ['Applicant', 'Role', 'Submitted', 'Action'], rows, row => `<tr>
           <td>${person(row)}</td><td>${h(label(row.role))}</td><td>${formatDate(row.kycSubmittedAt || row.createdAt)}</td>
           <td>${button('Review document', 'review', row._id, 'link-button')}</td></tr>`,
-        'No matching ID submissions.', { paged: true });
+        'No matching ID submissions.', { paged: isAdmin(), serverPaged: !isAdmin(), hasMore: data.hasMore });
       break;
     }
     case 'support': {
@@ -271,6 +292,16 @@ function render() {
       break;
     }
     case 'notices': {
+      if (!isAdmin()) {
+        const rows = data.notifications.filter(row => match(query, row.title, row.message));
+        root.innerHTML = toolbar('Search notifications') + table('Inbox', ['Title', 'Type', 'Date', 'Status'],
+          rows, row => `<tr><td><strong>${h(row.title)}</strong><small>${h(row.message)}</small></td>
+          <td>${h(label(row.type))}</td><td>${formatDate(row.createdAt)}</td>
+          <td>${row.isRead ? 'Read' : button('Mark as read', 'read-notice', row._id, 'link-button')}</td></tr>`,
+          'No matching notifications.', { paged: true, action: data.notifications.some(row => !row.isRead)
+            ? button('Mark all as read', 'read-all') : '' });
+        break;
+      }
       const rows = data.notifications.filter(row => match(query, row.title, row.message, row.recipient?.name, row.recipient?.email));
       root.innerHTML = toolbar('Search notifications') +
         table('Notification log', ['Title', 'Recipient', 'Type', 'Date'], rows, row => `<tr>
@@ -472,7 +503,8 @@ app.addEventListener('submit', event => {
   query = fields.get('query').trim();
   filter = fields.get('filter') ?? filter;
   listPage = 1;
-  render();
+  if (usesServerPaging()) load();
+  else render();
 });
 app.addEventListener('change', event => {
   if (event.target.name === 'filter' && event.target.form?.id === 'search') event.target.form.requestSubmit();
@@ -481,7 +513,7 @@ app.addEventListener('click', async event => {
   const control = event.target.closest('[data-action]');
   if (!control || !user) return;
   const { action, id } = control.dataset;
-  const row = id && (data.users || data.requests || data.complaints || []).find(item => item._id === id);
+  const row = id && (data?.users || data?.requests || data?.complaints || []).find(item => item._id === id);
   if (action === 'sign-out') {
     control.disabled = true;
     try { await request('session', { method: 'DELETE' }); login(); }
@@ -492,16 +524,30 @@ app.addEventListener('click', async event => {
     }
   }
   if (action === 'refresh') load();
-  if (action === 'previous') { listPage--; render(); }
-  if (action === 'next') { listPage++; render(); }
-  if (action === 'clear-search') { query = ''; listPage = 1; render(); }
+  if (['previous', 'next', 'clear-search'].includes(action)) {
+    if (action === 'clear-search') { query = ''; listPage = 1; }
+    else listPage += action === 'previous' ? -1 : 1;
+    if (usesServerPaging()) load();
+    else render();
+  }
+  if (!isAdmin() && (action === 'read-all' || action === 'read-notice')) {
+    control.disabled = true;
+    try {
+      await request(action === 'read-all' ? 'inbox/read' : `inbox/${encodeURIComponent(id)}/read`, { method: 'PUT' });
+      if (page === 'notices') load();
+    } catch (error) {
+      control.disabled = false;
+      const alert = document.querySelector('#notice');
+      if (alert) { alert.classList.add('error'); alert.textContent = error.message; }
+    }
+  }
   if (action === 'person' && row) showAccount(row);
   if (action === 'review' && row) showReview(row);
-  if (action === 'payout' && row) showPayout(row);
+  if (action === 'payout' && row && isAdmin()) showPayout(row);
   if (action === 'ticket' && row) showTicket(row);
-  if (action === 'funds') showFunds();
-  if (action === 'add-staff') showAddStaff();
-  if (action === 'notice') showNotice();
+  if (action === 'funds' && isAdmin()) showFunds();
+  if (action === 'add-staff' && isAdmin()) showAddStaff();
+  if (action === 'notice' && isAdmin()) showNotice();
 });
 dialog.addEventListener('submit', event => {
   if (event.target.id !== 'edit') return;

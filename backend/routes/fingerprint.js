@@ -2,7 +2,7 @@ const express = require('express');
 const { createHash, createPublicKey, randomBytes, verify } = require('crypto');
 const FingerprintKey = require('../models/FingerprintKey');
 const User = require('../models/User');
-const { protect } = require('../middleware/auth');
+const { protect, staffRoles } = require('../middleware/auth');
 
 const idPattern = /^[a-f0-9]{64}$/;
 const badProof = { success: false, error: 'Fingerprint sign-in could not be verified. Use your password to sign in.' };
@@ -67,7 +67,7 @@ module.exports = function fingerprintRouter(generateToken, formatUserResponse) {
     const credential = await FingerprintKey.findById(keyId);
     if (!credential) return {};
     const user = await User.findById(credential.user);
-    if (!user || user.email.toLowerCase() !== email.toLowerCase() || user.status === 'suspended' ||
+    if (!user || staffRoles.includes(user.role) || user.email.toLowerCase() !== email.toLowerCase() || user.status === 'suspended' ||
       user.sessionVersion !== credential.sessionVersion) return {};
     return { user, credential };
   }

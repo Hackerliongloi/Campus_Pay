@@ -7,7 +7,7 @@ const User = require('../models/User');
 const { notifyKycReviewers } = require('../utils/kyc');
 const sendEmail = require('../utils/email');
 const upload = require('../middleware/upload');
-const { protect } = require('../middleware/auth');
+const { protect, staffRoles, staffWebRequired } = require('../middleware/auth');
 const { Fido2Lib } = require('fido2-lib');
 
 // Initialize FIDO2/WebAuthn library
@@ -157,6 +157,7 @@ router.post('/login', async (req, res) => {
       return res.status(401).json({ success: false, error: 'Invalid credentials' });
     }
 
+    if (staffRoles.includes(user.role)) return res.status(403).json(staffWebRequired);
     const token = generateToken(user, 'password');
 
     res.status(200).json({
@@ -234,6 +235,8 @@ router.post('/webauthn/register-verify', protect, async (req, res) => {
     }
 
     // Check if challenge exists
+    if (staffRoles.includes(user.role)) return res.status(403).json(staffWebRequired);
+
     if (!user.currentChallenge) {
       return res.status(400).json({ success: false, error: 'WebAuthn registration was not initiated' });
     }
@@ -295,6 +298,8 @@ router.post('/webauthn/login-options', async (req, res) => {
     if (!user) {
       return res.status(404).json({ success: false, error: 'User not found' });
     }
+
+    if (staffRoles.includes(user.role)) return res.status(403).json(staffWebRequired);
 
     if (user.webauthnCredentials.length === 0) {
       return res.status(400).json({ success: false, error: 'No biometric credentials registered for this account' });
