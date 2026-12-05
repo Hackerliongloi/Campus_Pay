@@ -47,6 +47,7 @@ exports.protect = async (req, res, next) => {
       return res.status(403).json({ success: false, error: 'Your account has been suspended' });
     }
 
+    req.auth = decoded;
     next();
   } catch (err) {
     return res.status(401).json({ success: false, error: 'Not authorized to access this route' });

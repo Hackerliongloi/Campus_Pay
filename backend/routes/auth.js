@@ -20,8 +20,8 @@ const f2l = new Fido2Lib({
 });
 
 // Helper: Generate Session JWT Token
-const generateToken = (user) => {
-  return jwt.sign({ id: user._id, version: user.sessionVersion }, process.env.JWT_SECRET || 'campus_pay_local_secret_key_123456789', {
+const generateToken = (user, method) => {
+  return jwt.sign({ id: user._id, version: user.sessionVersion, method }, process.env.JWT_SECRET || 'campus_pay_local_secret_key_123456789', {
     expiresIn: process.env.JWT_EXPIRE || '7d',
   });
 };
@@ -54,6 +54,8 @@ const formatUserResponse = async (user) => {
 };
 
 
+router.use('/fingerprint', require('./fingerprint')(generateToken, formatUserResponse));
+
 const signupUploads = upload.fields([
   { name: 'profileImage', maxCount: 1 },
   { name: 'kycDocument', maxCount: 1 },
@@ -61,6 +63,23 @@ const signupUploads = upload.fields([
 
 const uploadUrl = (file) => !file ? '' : file.path?.startsWith('http') ? file.path : `/uploads/${file.filename}`;
 const textField = (value) => typeof value === 'string' ? value.trim() : '';
+const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const duplicateEmail = { success: false, code: 'EMAIL_IN_USE', error: 'This email already has an account. Please sign in.' };
+const emailExists = (email) => User.exists({ email }).collation({ locale: 'en', strength: 2 });
+
+router.post('/signup/check-email', async (req, res, next) => {
+  const email = textField(req.body.email).toLowerCase();
+  if (!emailPattern.test(email) || email.length > 254) {
+    return res.status(400).json({ success: false, error: 'Enter a valid email address.' });
+  }
+
+  try {
+    if (await emailExists(email)) return res.status(409).json(duplicateEmail);
+    res.json({ success: true });
+  } catch (err) {
+    next(err);
+  }
+});
 
 router.post('/signup', signupUploads, async (req, res, next) => {
   try {
@@ -72,7 +91,7 @@ router.post('/signup', signupUploads, async (req, res, next) => {
     if (!['student', 'vendor'].includes(role)) {
       return res.status(400).json({ success: false, error: 'Choose a student or vendor account.' });
     }
-    if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    if (!name || !emailPattern.test(email) || email.length > 254) {
       return res.status(400).json({ success: false, error: 'Enter your name and a valid email address.' });
     }
     if (typeof password !== 'string' || password.length < 8 || Buffer.byteLength(password, 'utf8') > 72) {
@@ -94,10 +113,7 @@ router.post('/signup', signupUploads, async (req, res, next) => {
       return res.status(400).json({ success: false, error: 'Enter all bank settlement details.' });
     }
 
-    const existing = await User.exists({ email }).collation({ locale: 'en', strength: 2 });
-    if (existing) {
-      return res.status(409).json({ success: false, error: 'This email already has an account. Please sign in.' });
-    }
+    if (await emailExists(email)) return res.status(409).json(duplicateEmail);
 
     const user = await User.create({
       name, email, role, password, mpin, bankDetails, kycDocument, kycStatus: 'pending', kycSubmittedAt: new Date(),
@@ -106,10 +122,10 @@ router.post('/signup', signupUploads, async (req, res, next) => {
 
     await notifyKycReviewers(user);
 
-    res.status(201).json({ success: true, token: generateToken(user), user: await formatUserResponse(user) });
+    res.status(201).json({ success: true, token: generateToken(user, 'password'), user: await formatUserResponse(user) });
   } catch (err) {
     if (err.code === 11000) {
-      return res.status(409).json({ success: false, error: 'This email already has an account. Please sign in.' });
+      return res.status(409).json(duplicateEmail);
     }
     next(err);
   }
@@ -141,7 +157,7 @@ router.post('/login', async (req, res) => {
       return res.status(401).json({ success: false, error: 'Invalid credentials' });
     }
 
-    const token = generateToken(user);
+    const token = generateToken(user, 'password');
 
     res.status(200).json({
       success: true,
