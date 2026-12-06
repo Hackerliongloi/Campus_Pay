@@ -10,6 +10,7 @@ const connectDB = require('./config/db');
 connectDB();
 
 const app = express();
+if (process.env.RENDER === 'true') app.set('trust proxy', 1);
 
 // Security Middlewares
 // Customize helmet to allow cross-origin image loading (needed for local uploads viewing in development)
@@ -48,7 +49,7 @@ app.use(express.urlencoded({ extended: true }));
 
 // HTTP Request Logger
 if (process.env.NODE_ENV === 'development') {
-  app.use(morgan('dev'));
+  app.use(morgan('dev', { skip: req => req.path === '/api/auth/google/callback' }));
 }
 
 // Serve uploads folder as static path

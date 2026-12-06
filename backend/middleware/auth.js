@@ -58,6 +58,9 @@ exports.protect = async (req, res, next) => {
     if (!req.adminWebSession && staffRoles.includes(req.user.role)) {
       return res.status(403).json(staffWebRequired);
     }
+    if (!req.adminWebSession && decoded.method !== 'google') {
+      return res.status(401).json({ success: false, error: 'Sign in with Google to continue.' });
+    }
     if (req.user.status === 'suspended') {
       return res.status(403).json({ success: false, error: 'Your account has been suspended' });
     }

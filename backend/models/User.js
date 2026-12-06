@@ -18,7 +18,7 @@ const UserSchema = new mongoose.Schema({
   },
   password: {
     type: String,
-    required: [true, 'Please add a password'],
+    required: [function () { return !this.googleSubject; }, 'Please add a password'],
     minlength: 6,
     select: false, // Don't return password by default
   },
@@ -92,22 +92,12 @@ const UserSchema = new mongoose.Schema({
     select: false,
   },
 
-  // WebAuthn Biometric details
-  webauthnCredentials: [
-    {
-      credentialId: { type: String, required: true },
-      publicKey: { type: String, required: true }, // base64 encoded
-      prevCounter: { type: Number, default: 0 },
-      transports: [String],
-    },
-  ],
-  currentChallenge: {
-    type: String,
-  },
+  googleSubject: String,
 }, {
   timestamps: true,
 });
 
+UserSchema.index({ googleSubject: 1 }, { unique: true, partialFilterExpression: { googleSubject: { $type: 'string' } } });
 UserSchema.index({ 'passwordReset.digest': 1 }, { sparse: true });
 UserSchema.index({ role: 1, status: 1, _id: 1 });
 
@@ -133,7 +123,7 @@ UserSchema.pre('save', async function (next) {
 
 // Compare password
 UserSchema.methods.matchPassword = async function (enteredPassword) {
-  return await bcrypt.compare(enteredPassword, this.password);
+  return !!this.password && await bcrypt.compare(enteredPassword, this.password);
 };
 
 // Compare MPIN

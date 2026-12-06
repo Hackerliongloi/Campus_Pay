@@ -9,21 +9,13 @@ const User = require('../models/User');
 const { notifyKycReviewers } = require('../utils/kyc');
 const sendEmail = require('../utils/email');
 const upload = require('../middleware/upload');
-const { protect, staffRoles, staffWebRequired } = require('../middleware/auth');
-const { Fido2Lib } = require('fido2-lib');
-
-// Initialize FIDO2/WebAuthn library
-const f2l = new Fido2Lib({
-  timeout: 60000,
-  rpId: process.env.RP_ID || 'localhost',
-  rpName: process.env.RP_NAME || 'CAMPUS-PAY-App',
-  challengeSize: 32,
-  cryptoParams: [-7, -257], // ES256, RS256
-});
+const { protect, staffRoles } = require('../middleware/auth');
+const googleConfig = require('../config/googleAuth');
+const googleAuthRouter = require('./googleAuth');
 
 // Helper: Generate Session JWT Token
-const generateToken = (user, method) => {
-  return jwt.sign({ id: user._id, version: user.sessionVersion, method }, process.env.JWT_SECRET || 'campus_pay_local_secret_key_123456789', {
+const generateToken = user => {
+  return jwt.sign({ id: user._id, version: user.sessionVersion, method: 'google' }, process.env.JWT_SECRET || 'campus_pay_local_secret_key_123456789', {
     expiresIn: process.env.JWT_EXPIRE || '7d',
   });
 };
@@ -52,12 +44,11 @@ const formatUserResponse = async (user) => {
     walletBalance,
     totalEarnings: user.totalEarnings,
     status: user.status,
-    hasWebAuthn: user.webauthnCredentials ? user.webauthnCredentials.length > 0 : false,
   };
 };
 
 
-router.use('/fingerprint', require('./fingerprint')(generateToken, formatUserResponse));
+router.use('/google', googleAuthRouter(generateToken, formatUserResponse));
 
 const signupUploads = upload.fields([
   { name: 'profileImage', maxCount: 1 },
@@ -70,35 +61,39 @@ const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const duplicateEmail = { success: false, code: 'EMAIL_IN_USE', error: 'This email already has an account. Please sign in.' };
 const emailExists = (email) => User.exists({ email }).collation({ locale: 'en', strength: 2 });
 
-router.post('/signup/check-email', async (req, res, next) => {
-  const email = textField(req.body.email).toLowerCase();
-  if (!emailPattern.test(email) || email.length > 254) {
-    return res.status(400).json({ success: false, error: 'Enter a valid email address.' });
-  }
-
+async function requireGoogleSignup(req, _res, next) {
   try {
-    if (await emailExists(email)) return res.status(409).json(duplicateEmail);
-    res.json({ success: true });
+    if (!googleConfig()) return next(Object.assign(new Error('Google sign-in is not configured yet.'), { statusCode: 503 }));
+    req.googleIdentity = googleAuthRouter.verifyGrant(req.headers.authorization?.match(/^Bearer (\S+)$/)?.[1]);
+    const { sub, email } = req.googleIdentity;
+    const existing = await User.findOne({ googleSubject: sub });
+    if (existing) {
+      return next(Object.assign(new Error('Your Google account is already registered. Sign in again to continue.'), { statusCode: 409 }));
+    }
+    if (await emailExists(email)) {
+      return next(Object.assign(new Error(duplicateEmail.error), { statusCode: 409 }));
+    }
+    next();
   } catch (err) {
     next(err);
   }
-});
+}
 
-router.post('/signup', signupUploads, async (req, res, next) => {
+router.post('/google/signup', requireGoogleSignup, signupUploads, createAccount);
+
+async function createAccount(req, res, next) {
   try {
+    const identity = req.googleIdentity;
     const name = textField(req.body.name);
-    const email = textField(req.body.email).toLowerCase();
-    const { role, password, mpin } = req.body;
+    const { email } = identity;
+    const { role, mpin } = req.body;
     const kycDocument = uploadUrl(req.files?.kycDocument?.[0]);
 
     if (!['student', 'vendor'].includes(role)) {
       return res.status(400).json({ success: false, error: 'Choose a student or vendor account.' });
     }
-    if (!name || !emailPattern.test(email) || email.length > 254) {
-      return res.status(400).json({ success: false, error: 'Enter your name and a valid email address.' });
-    }
-    if (typeof password !== 'string' || password.length < 8 || Buffer.byteLength(password, 'utf8') > 72) {
-      return res.status(400).json({ success: false, error: 'Use a password with at least 8 characters and at most 72 bytes.' });
+    if (name.length < 2 || name.length > 100 || !emailPattern.test(email) || email.length > 254) {
+      return res.status(400).json({ success: false, error: 'Enter a full name of 2 to 100 characters and a valid email address.' });
     }
     if (typeof mpin !== 'string' || !/^\d{4}$/.test(mpin)) {
       return res.status(400).json({ success: false, error: 'Set a four-digit transaction MPIN.' });
@@ -119,285 +114,25 @@ router.post('/signup', signupUploads, async (req, res, next) => {
     if (await emailExists(email)) return res.status(409).json(duplicateEmail);
 
     const user = await User.create({
-      name, email, role, password, mpin, bankDetails, kycDocument, kycStatus: 'pending', kycSubmittedAt: new Date(),
+      name, email, role, mpin, bankDetails, kycDocument, kycStatus: 'pending', kycSubmittedAt: new Date(),
+      googleSubject: identity.sub, isVerified: true,
       profileImage: uploadUrl(req.files?.profileImage?.[0]),
     });
 
     await notifyKycReviewers(user);
 
-    res.status(201).json({ success: true, token: generateToken(user, 'password'), user: await formatUserResponse(user) });
+    res.status(201).json({ success: true, token: generateToken(user), user: await formatUserResponse(user) });
   } catch (err) {
     if (err.code === 11000) {
       return res.status(409).json(duplicateEmail);
     }
     next(err);
   }
-});
-
-// @desc    Password Login
-// @route   POST /api/auth/login
-router.post('/login', async (req, res) => {
-  try {
-    const email = textField(req.body.email);
-    const { password } = req.body;
-
-    if (!email || typeof password !== 'string' || !password) {
-      return res.status(400).json({ success: false, error: 'Please provide email and password' });
-    }
-
-    const user = await User.findOne({ email }).select('+password') ||
-      await User.findOne({ email: email.toLowerCase() }).select('+password');
-    if (!user) {
-      return res.status(401).json({ success: false, error: 'Invalid credentials' });
-    }
-
-    if (user.status === 'suspended') {
-      return res.status(403).json({ success: false, error: 'Your account has been suspended by an Admin.' });
-    }
-
-    const isMatch = await user.matchPassword(password);
-    if (!isMatch) {
-      return res.status(401).json({ success: false, error: 'Invalid credentials' });
-    }
-
-    if (staffRoles.includes(user.role)) return res.status(403).json(staffWebRequired);
-    const token = generateToken(user, 'password');
-
-    res.status(200).json({
-      success: true,
-      token,
-      user: await formatUserResponse(user),
-    });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ success: false, error: 'Login failed. Server error.' });
-  }
-});
-
-// @desc    Generate WebAuthn Registration Options
-// @route   POST /api/auth/webauthn/register-options
-router.post('/webauthn/register-options', protect, async (req, res) => {
-  try {
-    const user = await User.findById(req.user.id);
-    if (!user) {
-      return res.status(404).json({ success: false, error: 'User not found' });
-    }
-
-    // Generate FIDO2 Attestation Options
-    const challenge = crypto.randomBytes(32).toString('base64url');
-    user.currentChallenge = challenge;
-    await user.save();
-
-    // Map existing credentials to prevent duplicate registrations
-    const excludeCredentials = user.webauthnCredentials.map((cred) => ({
-      id: cred.credentialId,
-      type: 'public-key',
-    }));
-
-    const options = {
-      challenge,
-      rp: {
-        name: process.env.RP_NAME || 'CAMPUS-PAY-App',
-        id: process.env.RP_ID || 'localhost',
-      },
-      user: {
-        id: user._id.toString(),
-        name: user.email,
-        displayName: user.name,
-      },
-      pubKeyCredParams: [
-        { type: 'public-key', alg: -7 },   // ES256
-        { type: 'public-key', alg: -257 }, // RS256
-      ],
-      timeout: 60000,
-      excludeCredentials,
-      authenticatorSelection: {
-        authenticatorAttachment: 'platform', // Enforce on-device (TouchID/FaceID/WindowsHello)
-        userVerification: 'required',
-        residentKey: 'required',
-      },
-      attestation: 'none',
-    };
-
-    res.json(options);
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ success: false, error: 'WebAuthn Options generation failed' });
-  }
-});
-
-// @desc    Verify WebAuthn Registration Credential
-// @route   POST /api/auth/webauthn/register-verify
-router.post('/webauthn/register-verify', protect, async (req, res) => {
-  try {
-    const { credentialResponse } = req.body;
-    const user = await User.findById(req.user.id);
-
-    if (!user) {
-      return res.status(404).json({ success: false, error: 'User not found' });
-    }
-
-    // Check if challenge exists
-    if (staffRoles.includes(user.role)) return res.status(403).json(staffWebRequired);
-
-    if (!user.currentChallenge) {
-      return res.status(400).json({ success: false, error: 'WebAuthn registration was not initiated' });
-    }
-
-    // In production, we verify using the fido2-lib
-    try {
-      const parsedCred = {
-        id: credentialResponse.id,
-        rawId: credentialResponse.rawId,
-        type: credentialResponse.type,
-        response: credentialResponse.response,
-      };
-
-      // FIDO2 Library attestation result parser
-      const attestationResult = await f2l.attestationResult(parsedCred, {
-        challenge: user.currentChallenge,
-        origin: process.env.ORIGIN || 'http://localhost:5173',
-        factor: 'either',
-      });
-
-      // Save credentials details in user record
-      const clientData = attestationResult.clientData;
-      const authnrData = attestationResult.authnrData;
-
-      const publicKeyPem = authnrData.get('credentialPublicKeyPem');
-      const counter = authnrData.get('counter') || 0;
-
-      user.webauthnCredentials.push({
-        credentialId: credentialResponse.id,
-        publicKey: Buffer.from(publicKeyPem).toString('base64'),
-        prevCounter: counter,
-        transports: credentialResponse.response.transports || [],
-      });
-
-      user.currentChallenge = undefined;
-      await user.save();
-
-      res.status(200).json({ success: true, message: 'Biometric Authenticator registered successfully!' });
-    } catch (verifyError) {
-      console.warn('Real WebAuthn failed, fallback or error output:', verifyError);
-      res.status(400).json({ success: false, error: `Authentication validation failed: ${verifyError.message}` });
-    }
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ success: false, error: 'WebAuthn verification failed' });
-  }
-});
-
-// @desc    Generate WebAuthn Login Options
-// @route   POST /api/auth/webauthn/login-options
-router.post('/webauthn/login-options', async (req, res) => {
-  try {
-    const { email } = req.body;
-    if (!email) {
-      return res.status(400).json({ success: false, error: 'Please provide email' });
-    }
-
-    const user = await User.findOne({ email });
-    if (!user) {
-      return res.status(404).json({ success: false, error: 'User not found' });
-    }
-
-    if (staffRoles.includes(user.role)) return res.status(403).json(staffWebRequired);
-
-    if (user.webauthnCredentials.length === 0) {
-      return res.status(400).json({ success: false, error: 'No biometric credentials registered for this account' });
-    }
-
-    // Generate FIDO2 Assertion Options
-    const challenge = crypto.randomBytes(32).toString('base64url');
-    user.currentChallenge = challenge;
-    await user.save();
-
-    const allowCredentials = user.webauthnCredentials.map((cred) => ({
-      id: cred.credentialId,
-      type: 'public-key',
-      transports: cred.transports,
-    }));
-
-    const options = {
-      challenge,
-      timeout: 60000,
-      rpId: process.env.RP_ID || 'localhost',
-      allowCredentials,
-      userVerification: 'required',
-    };
-
-    res.json(options);
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ success: false, error: 'Biometric login init options failed' });
-  }
-});
-
-// @desc    Verify WebAuthn Login Assertion
-// @route   POST /api/auth/webauthn/login-verify
-router.post('/webauthn/login-verify', async (req, res) => {
-  try {
-    const { email, credentialResponse } = req.body;
-
-    const user = await User.findOne({ email }).select('+password');
-    if (!user) {
-      return res.status(404).json({ success: false, error: 'User not found' });
-    }
-
-    if (!user.currentChallenge) {
-      return res.status(400).json({ success: false, error: 'Biometric login was not initiated' });
-    }
-
-    // Verify via Fido2
-    const credentialId = credentialResponse.id;
-    const userCredential = user.webauthnCredentials.find(
-      (cred) => cred.credentialId === credentialId
-    );
-
-    if (!userCredential) {
-      return res.status(400).json({ success: false, error: 'Credential not recognized for this account' });
-    }
-
-    try {
-      const publicKeyPem = Buffer.from(userCredential.publicKey, 'base64').toString('ascii');
-
-      const assertionResult = await f2l.assertionResult(credentialResponse, {
-        challenge: user.currentChallenge,
-        origin: process.env.ORIGIN || 'http://localhost:5173',
-        factor: 'either',
-        publicKey: publicKeyPem,
-        prevCounter: userCredential.prevCounter || 0,
-        userHandle: user._id.toString(),
-      });
-
-      // Update counter
-      const counter = assertionResult.authnrData.get('counter') || 0;
-      userCredential.prevCounter = counter;
-      user.currentChallenge = undefined;
-      await user.save();
-
-      const token = generateToken(user);
-
-      res.status(200).json({
-        success: true,
-        token,
-        user: await formatUserResponse(user),
-      });
-    } catch (verifyError) {
-      console.warn('Fido2 verification assertion failed:', verifyError);
-      res.status(400).json({ success: false, error: 'Invalid biometric authentication match' });
-    }
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ success: false, error: 'Biometric authentication validation failed' });
-  }
-});
+}
 
 // @desc    Get Current User Details
 // @route   GET /api/auth/me
-router.get('/me', protect, async (req, res) => {
-  res.set('Cache-Control', 'no-store');
+router.get('/me', (_req, res, next) => { res.set('Cache-Control', 'no-store'); next(); }, protect, async (req, res) => {
   try {
     const user = await User.findById(req.user.id);
     if (!user) {
@@ -442,7 +177,7 @@ router.post('/forgot-password', async (req, res, next) => {
     const now = new Date();
     const digest = resetDigest(token);
     const user = await User.findOneAndUpdate(
-      { email, $or: [
+      { email, role: { $in: staffRoles }, $or: [
         { 'passwordReset.requestedAt': { $exists: false } },
         { 'passwordReset.requestedAt': { $lte: new Date(now.getTime() - 60_000) } },
       ] },
@@ -482,7 +217,7 @@ router.post('/reset-password', async (req, res, next) => {
     }
 
     const digest = resetDigest(token);
-    const lookup = { 'passwordReset.digest': digest };
+    const lookup = { 'passwordReset.digest': digest, role: { $in: staffRoles } };
     const user = await User.exists({ ...lookup, 'passwordReset.expiresAt': { $gt: new Date() } });
     if (!user) return res.status(400).json({ success: false, error: 'This reset link is invalid or expired.' });
 
