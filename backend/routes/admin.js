@@ -274,9 +274,9 @@ router.post('/kyc-approve', async (req, res, next) => {
    ========================================================================== */
 
 async function supportQueue(role) {
-  const owners = await User.distinct('_id', { role: role === 'subadmin' ? 'student' : 'vendor' });
-  return role === 'subadmin' ? { student: { $in: owners } }
-    : { $or: [{ student: { $in: owners } }, { escalatedAt: { $ne: null } }] };
+  if (role === 'admin') return { escalatedAt: { $ne: null } };
+  const owners = await User.distinct('_id', { role: { $in: ['student', 'vendor'] } });
+  return { student: { $in: owners } };
 }
 
 // @desc    Get all complaints
@@ -307,7 +307,7 @@ router.post('/complaints/:id/escalate', authorize('subadmin'), async (req, res, 
     const reason = typeof req.body.reason === 'string' ? req.body.reason.trim() : '';
     if (!reason || reason.length > 1000) throw paymentError(400, 'Enter an escalation reason of up to 1,000 characters.');
     const ticket = await Complaint.findById(req.params.id).select('student').populate('student', 'role');
-    if (ticket?.student?.role !== 'student') throw paymentError(404, 'Student ticket not found.');
+    if (!['student', 'vendor'].includes(ticket?.student?.role)) throw paymentError(404, 'Ticket not found.');
 
     const updated = await Complaint.findOneAndUpdate(
       { _id: ticket.id, status: { $ne: 'resolved' }, escalatedAt: null },
@@ -319,7 +319,7 @@ router.post('/complaints/:id/escalate', authorize('subadmin'), async (req, res, 
     try {
       const admins = await User.distinct('_id', { role: 'admin', status: 'active' });
       await Notification.insertMany([
-        ...admins.map(recipient => ({ recipient, title: 'Student support ticket escalated',
+        ...admins.map(recipient => ({ recipient, title: 'Support ticket escalated to admins',
           message: `“${updated.title}” needs an admin reply.`, type: 'complaint' })),
         { recipient: ticket.student.id, title: 'Support ticket escalated',
           message: `“${updated.title}” was sent to an admin for review.`, type: 'complaint' },
@@ -342,16 +342,13 @@ router.post('/complaints/:id/resolve', async (req, res, next) => {
     if (!response || response.length > 2000) throw paymentError(400, 'Enter a response of up to 2,000 characters.');
 
     const target = await Complaint.findById(req.params.id).select('student escalatedAt').populate('student', 'role');
-    if (!target?.student || (req.user.role === 'subadmin' && target.student.role !== 'student')) {
-      throw paymentError(404, 'Ticket not found.');
-    }
-    const studentTicket = target.student.role === 'student';
+    if (!['student', 'vendor'].includes(target?.student?.role)) throw paymentError(404, 'Ticket not found.');
     const isSubadmin = req.user.role === 'subadmin';
-    if (studentTicket && isSubadmin === Boolean(target.escalatedAt)) {
-      throw paymentError(403, isSubadmin ? 'This ticket is awaiting an admin reply.' : 'A sub-admin must escalate this student ticket first.');
+    if (isSubadmin === Boolean(target.escalatedAt)) {
+      throw paymentError(403, isSubadmin ? 'This ticket is awaiting an admin reply.' : 'A sub-admin must escalate this ticket first.');
     }
     const complaint = await Complaint.findOneAndUpdate(
-      { _id: target.id, status: { $ne: 'resolved' }, ...(studentTicket ? { escalatedAt: isSubadmin ? null : { $ne: null } } : {}) },
+      { _id: target.id, status: { $ne: 'resolved' }, escalatedAt: isSubadmin ? null : { $ne: null } },
       { $set: { response, status: 'resolved', resolvedBy: req.user.id } },
       { new: true }
     );

@@ -7,7 +7,7 @@ const routes = {
   payouts: ['Vendor payouts', 'Review requests and record completed bank transfers.', '/redeem-requests'],
   directory: ['Directory', 'Find student and vendor accounts and view their status.', '/users'],
   reviews: ['ID reviews', 'Review submitted identity documents from students and vendors.', '/users'],
-  support: ['Support', 'Resolve escalated student tickets and vendor tickets.', '/complaints'],
+  support: ['Support', 'Resolve support tickets escalated by sub-admins.', '/complaints'],
   team: ['Sub-admins', 'Manage student services staff and their access.', '/users?role=subadmin'],
   notices: ['Notifications', 'Review notifications sent through Campus Pay.', '/notifications'],
 };
@@ -16,7 +16,7 @@ const subadminRoutes = {
   treasury: ['Treasury', 'View the institute balance and funding history.', '/institute-funds/history'],
   directory: ['Students', 'Find student accounts and review their status and canteen fee charges.', '/users'],
   reviews: ['ID reviews', 'Review student IDs and unlock frozen wallets after verification.', '/users'],
-  support: ['Support', 'Resolve student tickets or escalate them to an admin.', '/complaints'],
+  support: ['Support', 'Resolve student and vendor tickets or escalate them to an admin.', '/complaints'],
   notices: ['Notifications', 'View updates assigned to your account.', '/inbox'],
 };
 const isAdmin = () => user?.role === 'admin';

@@ -35,7 +35,7 @@ router.post('/', authorize('student', 'vendor'), upload.single('screenshot'), as
 
     // Notify the reviewers who can open the ticket.
     try {
-      const admins = await User.find({ role: req.user.role === 'vendor' ? 'admin' : 'subadmin', status: 'active' });
+      const admins = await User.find({ role: 'subadmin', status: 'active' });
       for (const admin of admins) {
         await Notification.create({
           recipient: admin._id,
