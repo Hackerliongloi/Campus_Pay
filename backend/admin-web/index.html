@@ -12,7 +12,14 @@
 </head>
 <body>
   <a class="skip" href="#workspace">Skip to workspace</a>
-  <div id="app"><main id="workspace" class="startup"><img class="brand-mark" src="/branding/campus-pay.png" width="72" height="72" alt=""><p role="status">Loading Campus Pay…</p></main></div>
+  <div id="app">
+    <main id="workspace" class="startup">
+      <div class="loading-status loading-center" role="status">
+        <img class="brand-mark loading-icon" src="/branding/campus-pay.png" width="72" height="72" alt="">
+        <span>Loading Campus Pay…</span>
+      </div>
+    </main>
+  </div>
   <dialog id="dialog" aria-labelledby="dialog-heading">
     <header class="dialog-header">
       <h2 id="dialog-heading"></h2>

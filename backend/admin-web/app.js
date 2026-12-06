@@ -58,6 +58,7 @@ const person = user => user ? `<strong>${h(user.name)}</strong><small>${h(user.e
 const detail = (title, value) => `<div><dt>${h(title)}</dt><dd>${h(value || '—')}</dd></div>`;
 const details = (...entries) => `<dl class="details">${entries.join('')}</dl>`;
 const brandMark = '<img class="brand-mark" src="/branding/campus-pay.png" width="42" height="42" alt="">';
+const loadingIcon = '<img class="brand-mark loading-icon" src="/branding/campus-pay.png" width="36" height="36" alt="">';
 
 let user;
 let page;
@@ -108,6 +109,7 @@ function login(message = '') {
           <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
           <p role="alert" class="message error" data-error>${h(message)}</p>
           <button type="submit">Sign in</button>
+          <p class="loading-status" role="status" data-sign-in-progress hidden>${loadingIcon}<span></span></p>
           <a href="/account/password.html">Forgot password?</a>
         </form>
       </section>
@@ -117,14 +119,19 @@ function login(message = '') {
     const form = event.currentTarget;
     const submit = form.querySelector('button');
     const error = form.querySelector('[data-error]');
+    const progress = form.querySelector('[data-sign-in-progress]');
     submit.disabled = true;
     error.textContent = '';
+    progress.hidden = false;
+    progress.querySelector('span').textContent = 'Signing in…';
     try {
       const result = await request('session', { method: 'POST', body: Object.fromEntries(new FormData(form)) });
       enter(result.user);
     } catch (err) {
       error.textContent = err.message;
       submit.disabled = false;
+      progress.hidden = true;
+      progress.querySelector('span').textContent = '';
     }
   });
 }
@@ -178,7 +185,7 @@ async function load() {
     document.title = `${title} | Campus Pay Staff`;
     app.querySelector('#workspace').innerHTML = `<header class="page-head"><div><h1>${title}</h1><p class="muted">${description}</p></div>${button('Refresh', 'refresh')}</header>
       <p id="notice" class="message" role="status"></p>
-      <p id="page-progress" class="muted" role="status" hidden></p>
+      <p id="page-progress" class="loading-status" role="status" hidden>${loadingIcon}<span></span></p>
       <div id="content" class="stack"></div>`;
   }
 
@@ -188,12 +195,14 @@ async function load() {
   const version = ++loadVersion;
   const root = document.querySelector('#content');
   const progress = document.querySelector('#page-progress');
+  const progressText = progress.querySelector('span');
   const alert = document.querySelector('#notice');
   const existingTable = root.querySelector('.table-card');
   if (existingTable) existingTable.inert = true;
   root.setAttribute('aria-busy', 'true');
+  progress.classList.toggle('loading-center', !data);
   progress.hidden = false;
-  progress.textContent = data ? 'Updating…' : 'Loading…';
+  progressText.textContent = data ? 'Updating…' : 'Loading…';
   alert.textContent = '';
   alert.classList.remove('error');
 
@@ -238,7 +247,7 @@ async function load() {
     if (version === loadVersion) {
       root.setAttribute('aria-busy', 'false');
       progress.hidden = true;
-      progress.textContent = '';
+      progressText.textContent = '';
     }
   }
 }
@@ -492,7 +501,8 @@ function showFreezeAll() {
 
 async function showInspection(id, role) {
   const title = `${label(role)} inspection`;
-  showDialog(title, '<p id="inspection-loading" role="status">Loading account activity…</p>', null, { mode: 'inspection' });
+  showDialog(title, `<p id="inspection-loading" class="loading-status loading-center" role="status">
+    ${loadingIcon}<span>Loading account activity…</span></p>`, null, { mode: 'inspection' });
   const loading = dialog.querySelector('#inspection-loading');
   let report;
   try {
