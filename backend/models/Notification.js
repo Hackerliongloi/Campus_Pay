@@ -24,10 +24,14 @@ const NotificationSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    pushNextAt: { type: Date, default: Date.now, select: false },
+    pushAttempts: { type: Number, default: 0, select: false },
   },
   {
     timestamps: true,
   }
 );
+
+NotificationSchema.index({ pushNextAt: 1 }, { sparse: true });
 
 module.exports = mongoose.model('Notification', NotificationSchema);

@@ -288,12 +288,6 @@ router.post('/refund-student', protect, authorize('vendor'), async (req, res, ne
       await transaction.save({ session });
       return { transaction, walletBalance: updated.walletBalance };
     });
-    if (result.walletBalance !== undefined) {
-      await Notification.create({
-        recipient: result.transaction.receiver, title: 'Purchase refunded',
-        message: `₹${result.transaction.amount} refunded by ${vendor.name}.`, type: 'transaction',
-      }).catch(err => console.error('Failed to save refund notification:', err.message));
-    }
     res.json({ success: true, ...result });
   } catch (err) {
     next(err);

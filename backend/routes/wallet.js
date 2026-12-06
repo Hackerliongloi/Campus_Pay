@@ -3,7 +3,6 @@ const router = express.Router();
 const User = require('../models/User');
 const upload = require('../middleware/upload');
 const Transaction = require('../models/Transaction');
-const Notification = require('../models/Notification');
 const { protect, authorize } = require('../middleware/auth');
 
 const mongoose = require('mongoose');
@@ -101,15 +100,9 @@ router.post('/transfer', protect, authorize('student'), async (req, res, next) =
       if (!fund) throw paymentError(400, 'Insufficient institute balance.');
       await User.updateOne({ _id: receiver.id }, adjustBalance({ walletBalance: rupees, totalEarnings: rupees }), { session });
       await transaction.save({ session });
-      return { transaction, balance: fund.balance, vendorName: receiver.name };
+      return { transaction, balance: fund.balance };
     });
 
-    if (result.vendorName) {
-      await Notification.create([
-        { recipient: result.transaction.receiver, title: 'Payment received', message: `You received ₹${result.transaction.amount} from ${sender.name}.`, type: 'transaction' },
-        { recipient: sender.id, title: 'Payment sent', message: `₹${result.transaction.amount} paid to ${result.vendorName} and added to your campus fees.`, type: 'transaction' },
-      ]).catch(err => console.error('Failed to save payment notifications:', err.message));
-    }
     res.json({ success: true, transaction: result.transaction, balance: result.balance });
   } catch (err) {
     next(err);

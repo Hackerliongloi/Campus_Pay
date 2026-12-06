@@ -5,9 +5,10 @@ const helmet = require('helmet');
 const morgan = require('morgan');
 const path = require('path');
 const connectDB = require('./config/db');
+const { startMobilePush } = require('./utils/mobilePush');
 
 // Connect to database
-connectDB();
+connectDB().then(startMobilePush);
 
 const app = express();
 if (process.env.RENDER === 'true') app.set('trust proxy', 1);

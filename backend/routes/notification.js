@@ -1,13 +1,49 @@
 const express = require('express');
 const router = express.Router();
 const Notification = require('../models/Notification');
+const PushDevice = require('../models/PushDevice');
 const { protect, authorize } = require('../middleware/auth');
+const { inboxEntries } = require('../utils/notificationInbox');
+const { isMobilePushConfigured } = require('../utils/mobilePush');
 
 // Apply auth protection to all routes in this file
 router.use(protect);
 
 const subscribers = new Map();
 let notificationChanges;
+const isDeviceToken = token => typeof token === 'string' && /^[\w:-]{20,4096}$/.test(token);
+
+router.put('/device', authorize('student', 'vendor'), async (req, res, next) => {
+  const { token, previousToken } = req.body || {};
+  if (!isDeviceToken(token)) return res.status(400).json({ success: false, error: 'Invalid notification token.' });
+  if (!Number.isFinite(req.auth.exp)) return res.status(401).json({ success: false, error: 'Sign in again to enable alerts.' });
+  if (!isMobilePushConfigured()) return res.status(503).json({ success: false, error: 'Phone alerts are not available yet.' });
+
+  try {
+    await PushDevice.updateOne({ token }, { $set: {
+      recipient: req.user._id,
+      sessionVersion: req.user.sessionVersion,
+      expiresAt: new Date(req.auth.exp * 1000),
+    } }, { upsert: true });
+    if (previousToken !== token && isDeviceToken(previousToken)) {
+      await PushDevice.deleteOne({ token: previousToken, recipient: req.user._id });
+    }
+    return res.json({ success: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.delete('/device', authorize('student', 'vendor'), async (req, res, next) => {
+  const { token } = req.body || {};
+  if (!isDeviceToken(token)) return res.status(400).json({ success: false, error: 'Invalid notification token.' });
+  try {
+    await PushDevice.deleteOne({ token, recipient: req.user._id });
+    return res.json({ success: true });
+  } catch (err) {
+    next(err);
+  }
+});
 
 function startWatchingNotifications() {
   if (notificationChanges) return;
@@ -72,7 +108,7 @@ router.get('/stream', authorize('student'), (req, res, next) => {
 // @access  Private
 router.get('/', async (req, res) => {
   try {
-    const notifications = await Notification.find({ recipient: req.user.id })
+    const notifications = await Notification.find({ recipient: req.user.id, ...inboxEntries })
       .sort({ createdAt: -1 })
       .limit(50); // limit to most recent 50 notifications
 
