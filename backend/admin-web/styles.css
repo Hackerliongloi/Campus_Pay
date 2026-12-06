@@ -123,3 +123,7 @@ dialog::backdrop { background: #0d1c38a6; }
   .login-brand { padding: 1.5rem; }
   .login-form { align-items: start; }
 }
+
+.page-head .file-link { justify-self: start; }
+.review-check { display: flex; align-items: center; gap: .55rem; }
+.review-check input { min-height: 0; width: auto; margin: 0; }

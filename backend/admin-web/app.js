@@ -17,13 +17,14 @@ const subadminRoutes = {
   overview: ['Overview', 'Review student IDs, answer support tickets, and check canteen fee charges.', '/analytics'],
   treasury: ['Treasury', 'View the institute balance and funding history.', '/institute-funds/history'],
   directory: ['Students', 'Find student accounts and review their status and canteen fee charges.', '/users'],
-  reviews: ['ID reviews', 'Review student IDs and unlock frozen wallets after verification.', '/users'],
+  reviews: ['ID reviews', 'Review submitted student IDs.', '/users'],
+  frozen: ['Frozen accounts', 'Review student records and confirm spending before unlocking wallets.', '/users'],
   support: ['Support', 'Resolve student and vendor tickets or escalate them to an admin.', '/complaints'],
   notices: ['Notifications', 'View updates assigned to your account.', '/inbox'],
 };
 const isAdmin = () => user?.role === 'admin';
 const accessibleRoutes = () => isAdmin() ? routes : subadminRoutes;
-const usesServerPaging = () => !isAdmin() && ['directory', 'reviews'].includes(page);
+const usesServerPaging = () => !isAdmin() && ['directory', 'reviews', 'frozen'].includes(page);
 const labels = {
   add_institute_funds: 'Treasury addition', redeem: 'Bank payout', pay: 'Payment', refund: 'Refund',
   add: 'Balance addition', send: 'Transfer', kyc: 'Identity review', system: 'System', complaint: 'Support',
@@ -146,8 +147,9 @@ async function load(navigate = false) {
   if (!user) return;
   const route = location.hash.slice(1);
   const allowed = accessibleRoutes();
-  const next = Object.hasOwn(allowed, route) ? route : 'overview';
-  if (next !== route && Object.hasOwn(routes, route)) history.replaceState(null, '', '#overview');
+  const report = isAdmin() && /^(inspect-students|inspect-vendors)\/([a-f0-9]{24})$/.exec(route);
+  const next = report ? report[1] : Object.hasOwn(allowed, route) ? route : 'overview';
+  if (!report && next !== route && Object.hasOwn(routes, route.split('/')[0])) history.replaceState(null, '', '#overview');
   if (page !== next || navigate) {
     page = next;
     query = '';
@@ -160,14 +162,19 @@ async function load(navigate = false) {
     if (link.dataset.route === page) link.setAttribute('aria-current', 'page');
     else link.removeAttribute('aria-current');
   });
-  const [title, description, endpoint] = allowed[page];
+  const students = page === 'inspect-students';
+  const [title, description, endpoint] = report
+    ? [students ? 'Student inspection' : 'Vendor inspection', '']
+    : allowed[page];
+  const back = report ? `<a class="file-link secondary" href="#${page}">← Back to ${students ? 'students' : 'vendors'}</a>` : '';
   document.title = `${title} | Campus Pay Staff`;
   const content = app.querySelector('#workspace');
-  content.innerHTML = `<header class="page-head"><div><h1>${title}</h1><p class="muted">${description}</p></div>${button('Refresh', 'refresh')}</header>
+  content.innerHTML = `<header class="page-head"><div class="stack">${back}<h1>${title}</h1>${description ? `<p class="muted">${description}</p>` : ''}</div>${button('Refresh', 'refresh')}</header>
     <p id="notice" class="message" role="status">${h(notice)}</p>
     <div id="content" class="stack" aria-busy="true"><p class="card" role="status">Loading…</p></div>`;
   notice = '';
   try {
+    if (report) return await renderInspection(report[2], students ? 'student' : 'vendor', version);
     const params = new URLSearchParams();
     if (usesServerPaging()) {
       params.set('view', page);
@@ -272,19 +279,27 @@ function render() {
       root.innerHTML = toolbar('Search by name or email', [['', 'All statuses'], ['active', 'Active'], ['suspended', 'Suspended'], ['frozen', 'Frozen']]) +
         table(students ? 'Student accounts' : 'Vendor accounts', ['Name', 'Access', 'Identity', 'Action'], rows, row => `<tr>
           <td>${person(row)}</td><td>${badge(row.status)}</td><td>${badge(row.kycStatus)}</td>
-          <td>${button('Inspect', 'inspect', row._id, 'link-button')}</td></tr>`, 'No matching accounts.', {
+          <td><a class="file-link link-button" href="#${page}/${h(row._id)}" target="_blank" rel="noopener" aria-label="Inspect ${h(row.name)} (opens in a new tab)">Inspect</a></td></tr>`, 'No matching accounts.', {
           paged: true, action: students ? button('Freeze all accounts', 'freeze-all') : '',
         });
+      break;
+    }
+    case 'frozen': {
+      root.innerHTML = toolbar('Search by name or email') +
+        table('Frozen student wallets', ['Student', 'Identity', 'Action'], data.users, row => `<tr>
+          <td>${person(row)}</td><td>${badge(row.kycStatus)}</td>
+          <td>${button('Review wallet', 'review-wallet', row._id, 'link-button')}</td></tr>`,
+        'No matching frozen wallets.', { serverPaged: true, hasMore: data.hasMore });
       break;
     }
     case 'reviews': {
       const rows = data.users.filter(row => ['student', 'vendor'].includes(row.role) && row.kycStatus === 'pending'
         && row.status !== 'suspended'
-        && row.kycDocument && (!isAdmin() || row.status !== 'frozen' || row.role !== 'student') && (!filter || row.role === filter) && (!isAdmin() || match(query, row.name, row.email)))
+        && row.kycDocument && (row.status !== 'frozen' || row.role !== 'student') && (!filter || row.role === filter) && (!isAdmin() || match(query, row.name, row.email)))
         .sort((first, second) => new Date(first.kycSubmittedAt || first.createdAt) - new Date(second.kycSubmittedAt || second.createdAt));
       root.innerHTML = toolbar('Search identity submissions', isAdmin() ? [['', 'All submissions'], ['student', 'Students'], ['vendor', 'Vendors']] : []) +
         table('Pending submissions', ['Applicant', 'Review', 'Submitted', 'Action'], rows, row => `<tr>
-          <td>${person(row)}</td><td>${h(row.role === 'student' && row.status === 'frozen' ? 'Wallet unlock' : label(row.role))}</td><td>${formatDate(row.kycSubmittedAt || row.createdAt)}</td>
+          <td>${person(row)}</td><td>${h(label(row.role))}</td><td>${formatDate(row.kycSubmittedAt || row.createdAt)}</td>
           <td>${button('Review document', 'review', row._id, 'link-button')}</td></tr>`,
         'No matching ID submissions.', { paged: isAdmin(), serverPaged: !isAdmin(), hasMore: data.hasMore });
       break;
@@ -398,15 +413,15 @@ function showAccount(row) {
   showDialog('Account details', details(detail('Name', row.name), detail('Email', row.email), detail('Role', label(row.role)),
     detail('Account status', label(row.status))) +
     (student ? '<p id="fee-total" role="status">Loading canteen fee charges…</p>' : '') +
-    (frozenStudent ? '<p>The student wallet is locked. A sub-admin can unlock it from ID reviews after the student uploads a new ID.</p>' : '') +
+    (frozenStudent ? '<p>The student wallet is locked. A sub-admin can unlock it from Frozen accounts after reviewing the student’s records and recorded spend.</p>' : '') +
     (canFreezeStudent ? '<div class="actions"><button type="button" id="freeze-student" class="secondary">Freeze student wallet</button></div>' : '') +
     (options.length ? form(`<label>Change account status<select name="status" required><option value="">Select a status</option>${options.map(status =>
       `<option value="${status}">${h(label(status))}</option>`).join('')}</select></label>`, 'Review status change') : ''),
   values => showDialog('Confirm account status', `<p>${h(row.name)}’s account will change from ${h(label(row.status).toLowerCase())} to ${h(label(values.status).toLowerCase())}.</p>` +
     form('', 'Confirm status change'), () => updateStatus(values.status, 'Account status updated.')));
   dialog.querySelector('#freeze-student')?.addEventListener('click', () => {
-    showDialog('Freeze student wallet', `<p>${h(row.name)} can still view their balance, fees, and history. Payments and refunds will pause until a sub-admin approves a new student ID.</p>` +
-      form('', 'Confirm wallet freeze'), () => updateStatus('frozen', 'Student wallet frozen. The student was asked to upload a new ID.'));
+    showDialog('Freeze student wallet', `<p>${h(row.name)} can still view their balance, fees, and history. Payments and refunds will pause until a sub-admin reviews the student account and recorded spend.</p>` +
+      form('', 'Confirm wallet freeze'), () => updateStatus('frozen', 'Student wallet frozen and added to the sub-admin review queue.'));
   });
   if (row.role === 'student') {
     const text = document.querySelector('#fee-total');
@@ -427,94 +442,98 @@ function showFreezeAll() {
     ));
 }
 
-async function showInspection(row) {
-  showDialog('Account inspection', '<p role="status" id="inspection-loading">Loading account activity…</p>');
-  const loading = dialog.querySelector('#inspection-loading');
-  try {
-    const { account, activity, totalPaise, limitPaise } = await api(`/users/${row._id}/inspection`);
-    if (!dialog.open || !loading.isConnected) return;
-    const suspended = account.status === 'suspended';
-    const statusAction = suspended ? 'Unsuspend account' : 'Suspend account';
-    const accountSummary = details(detail('Name', account.name), detail('Email', account.email),
-      detail('Access', label(account.status)), detail('Identity', label(account.kycStatus)),
-      ...(account.role === 'student' ? [
-        detail('Recorded canteen spend', rupees(totalPaise / 100)),
-        detail('Remaining spend', rupees(Math.max(0, limitPaise - totalPaise) / 100)),
-      ] : [detail('Wallet balance', rupees(account.walletBalance))]));
-    const rows = activity.map(item => `<tr>
-      <td><strong>${h(item.action)}</strong>${item.reference ? `<small>${h(item.reference)}</small>` : ''}</td>
-      <td>${h(item.actor?.name || '—')}</td>
-      <td>${item.from ? `${h(label(item.from))} → ` : ''}${item.to ? h(label(item.to)) : ''}
-        ${typeof item.amountPaise === 'number' ? h(rupees(item.amountPaise / 100)) : item.to ? '' : '—'}</td>
-      <td>${formatDate(item.at)}</td></tr>`).join('');
-    showDialog(account.role === 'student' ? 'Student inspection' : 'Vendor inspection',
-      accountSummary + `<div class="actions"><button type="button" class="secondary" id="inspection-status">${statusAction}</button></div>
-      <section><h3>Recent account activity</h3>${rows ? `<div class="table-scroll" tabindex="0" aria-label="Recent account activity">
-      <table><thead><tr><th scope="col">Event</th><th scope="col">Actor</th><th scope="col">Change or amount</th><th scope="col">Date</th></tr></thead>
-      <tbody>${rows}</tbody></table></div>` : '<p class="muted">No account activity was recorded.</p>'}</section>`);
-    dialog.querySelector('#inspection-status').addEventListener('click', () => {
-      const explanation = suspended
-        ? account.restoreFrozenWalletOnUnsuspend ? 'Signing in will be available again. The student wallet stays frozen until a sub-admin completes its review.'
-          : 'This account will be able to sign in again.'
-        : 'This account will lose access and its current sessions will expire.';
-      showDialog(statusAction, `<p>${h(account.name)}. ${h(explanation)}</p>` + form('', statusAction), () => mutate(
-        () => api('/users/status', { method: 'POST', body: {
-          userId: account._id, status: suspended ? 'active' : 'suspended', expectedStatus: account.status,
-        } }),
-        result => result.user.status === 'suspended' ? 'Account suspended.'
-          : result.user.status === 'frozen' ? 'Account unsuspended. Its wallet is still frozen.' : 'Account unsuspended.'
-      ));
-    });
-  } catch (error) {
-    if (loading.isConnected) loading.textContent = error.message;
-  }
+async function renderInspection(id, role, version) {
+  const { account, activity, totalPaise, dailySpentPaise, limitPaise } = await api(`/users/${id}/inspection`);
+  if (version !== loadVersion) return;
+  if (account.role !== role) throw new Error('This account does not match the selected directory.');
+  document.title = `${account.name} | Campus Pay Staff`;
+  const suspended = account.status === 'suspended';
+  const statusAction = suspended ? 'Unsuspend account' : 'Suspend account';
+  const accountSummary = details(detail('Name', account.name), detail('Email', account.email),
+    detail('Access', label(account.status)), detail('Identity', label(account.kycStatus)),
+    ...(account.role === 'student' ? [
+      detail('Canteen charges on fees', rupees(totalPaise / 100)),
+      detail('Spent today', rupees(dailySpentPaise / 100)),
+      detail('Daily limit', rupees(limitPaise / 100)),
+      detail('Remaining today', rupees(Math.max(0, limitPaise - dailySpentPaise) / 100)),
+    ] : [detail('Wallet balance', rupees(account.walletBalance))]));
+  const rows = activity.map(item => `<tr>
+    <td><strong>${h(item.action)}</strong>${item.reference ? `<small>${h(item.reference)}</small>` : ''}</td>
+    <td>${h(item.actor?.name || '—')}</td>
+    <td>${item.from ? `${h(label(item.from))} → ` : ''}${item.to ? h(label(item.to)) : ''}
+      ${typeof item.amountPaise === 'number' ? h(rupees(item.amountPaise / 100)) : item.to ? '' : '—'}</td>
+    <td>${formatDate(item.at)}</td></tr>`).join('');
+  const root = document.querySelector('#content');
+  root.setAttribute('aria-busy', 'false');
+  root.innerHTML = `<section class="card stack"><h2>${h(account.name)}</h2>${accountSummary}
+    <div class="actions"><button type="button" class="secondary" id="inspection-status">${statusAction}</button></div></section>
+    <section class="card stack"><h2>Recent account activity</h2>${rows ? `<div class="table-scroll" tabindex="0" aria-label="Recent account activity">
+    <table><thead><tr><th scope="col">Event</th><th scope="col">Actor</th><th scope="col">Change or amount</th><th scope="col">Date</th></tr></thead>
+    <tbody>${rows}</tbody></table></div>` : '<p class="muted">No account activity was recorded.</p>'}</section>`;
+  root.querySelector('#inspection-status').addEventListener('click', () => {
+    const explanation = suspended
+      ? account.restoreFrozenWalletOnUnsuspend ? 'Signing in will be available again. The student wallet stays frozen until a sub-admin completes its review.'
+        : 'This account will be able to sign in again.'
+      : 'This account will lose access and its current sessions will expire.';
+    showDialog(statusAction, `<p>${h(account.name)}. ${h(explanation)}</p>` + form('', statusAction), () => mutate(
+      () => api('/users/status', { method: 'POST', body: {
+        userId: account._id, status: suspended ? 'active' : 'suspended', expectedStatus: account.status,
+      } }),
+      result => result.user.status === 'suspended' ? 'Account suspended.'
+        : result.user.status === 'frozen' ? 'Account unsuspended. Its wallet is still frozen.' : 'Account unsuspended.'
+    ));
+  });
+}
+
+function showFrozenWallet(row) {
+  showDialog('Review frozen wallet', details(detail('Student', row.name), detail('Email', row.email),
+    detail('Identity status', label(row.kycStatus))) +
+    '<h3>Student ID on file</h3>' +
+    (row.kycDocument ? attachment(row.kycDocument, 'Student ID on file') : '<p class="muted">There is no student ID on file.</p>') +
+    `<p id="recorded-spend" role="status">Loading recorded canteen spend…</p>
+    <form id="edit" class="stack">
+      ${field('Confirmed spent balance (₹)', 'spentBalance', { extra: 'required inputmode="decimal" maxlength="16"' })}
+      <label class="review-check"><input name="reviewed" type="checkbox" required> I reviewed the student account and its records.</label>
+      <div class="actions"><button id="unlock-wallet" type="submit" disabled>Unlock wallet</button></div>
+    </form>`, values => mutate(() => api(`/users/${row._id}/unlock-wallet`, {
+    method: 'POST', body: { reviewed: values.reviewed === 'on', spentBalance: values.spentBalance.trim() },
+  }), 'Student wallet unlocked.'));
+  const recorded = dialog.querySelector('#recorded-spend');
+  const unlock = dialog.querySelector('#unlock-wallet');
+  api(`/users/${row._id}/fees`).then(result => {
+    if (!recorded.isConnected) return;
+    recorded.textContent = `Recorded canteen charges on fees: ${rupees(result.totalPaise / 100)}. Enter this amount after checking it.`;
+    unlock.disabled = false;
+  }).catch(error => {
+    if (recorded.isConnected) recorded.textContent = error.message;
+  });
 }
 
 function showReview(row) {
-  const walletReview = !isAdmin() && row.role === 'student' && row.status === 'frozen';
-  showDialog(walletReview ? 'Review ID to unlock wallet' : 'Review identity document', details(detail('Applicant', row.name), detail('Role', label(row.role)),
+  showDialog('Review identity document', details(detail('Applicant', row.name), detail('Role', label(row.role)),
     detail('Submitted', formatDate(row.kycSubmittedAt || row.createdAt))) +
     attachment(row.kycDocument, 'Submitted identity document', true) +
     `<p id="file-status" role="status">Open or preview the document before approving.</p>
-    <form id="edit" class="stack">${walletReview ? `<p id="recorded-spend" role="status">Loading recorded canteen spend…</p>
-      ${field('Confirmed spent balance (₹)', 'spentBalance', { extra: 'inputmode="decimal" maxlength="15" placeholder="Enter the recorded amount"' })}` : ''}
+    <form id="edit" class="stack">
       ${textBox('Reason for requesting a new ID', 'reason', 300, false)}
-      <div class="actions"><button id="approve-id" name="decision" value="approve" type="submit" disabled>${walletReview ? 'Approve ID and unlock wallet' : 'Approve ID'}</button>
+      <div class="actions"><button id="approve-id" name="decision" value="approve" type="submit" disabled>Approve ID</button>
       <button class="secondary" name="decision" value="reject" type="submit">Request new ID</button></div>
     </form>`, (values, submit) => {
     const action = submit.value;
-    if (walletReview && action === 'approve' && !/^\d+(?:\.\d{1,2})?$/.test(values.spentBalance.trim())) {
-      dialog.querySelector('#dialog-error').textContent = 'Enter the spent balance shown above, including 0 where applicable.';
-      return;
-    }
     if (action === 'reject' && !values.reason.trim()) {
       dialog.querySelector('#dialog-error').textContent = 'Enter a reason so the applicant knows what to correct.';
       return;
     }
     mutate(() => api('/kyc-approve', { method: 'POST', body: {
       vendorId: row._id, document: row.kycDocument, action, rejectionReason: values.reason.trim(),
-      ...(walletReview && action === 'approve' ? { spentBalance: values.spentBalance.trim() } : {}),
-    } }), action === 'approve' ? walletReview ? 'Identity approved and wallet unlocked.' : 'Identity approved.'
-      : 'A new identity document was requested.');
+    } }), action === 'approve' ? 'Identity approved.' : 'A new identity document was requested.');
   });
   const approve = dialog.querySelector('#approve-id');
   const fileStatus = dialog.querySelector('#file-status');
-  const recordedSpend = dialog.querySelector('#recorded-spend');
-  let documentReady = false;
-  let spendReady = !walletReview;
   const ready = () => {
-    documentReady = true;
-    approve.disabled = !spendReady;
+    approve.disabled = false;
     fileStatus.textContent = 'Document opened. Check that the details match.';
   };
-  if (walletReview) {
-    api(`/users/${row._id}/fees`).then(result => {
-      if (!recordedSpend.isConnected) return;
-      recordedSpend.textContent = `Recorded canteen spend: ${rupees(result.totalPaise / 100)}. Enter this amount after checking it.`;
-      spendReady = true;
-      approve.disabled = !documentReady;
-    }).catch(error => { if (recordedSpend.isConnected) recordedSpend.textContent = error.message; });
-  }
   const image = dialog.querySelector('[data-review-image]');
   if (image) {
     if (image.complete && image.naturalWidth) ready();
@@ -662,7 +681,7 @@ app.addEventListener('click', async event => {
     }
   }
   if (action === 'person' && row) showAccount(row);
-  if (action === 'inspect' && row && isAdmin()) showInspection(row);
+  if (action === 'review-wallet' && row && page === 'frozen' && !isAdmin()) showFrozenWallet(row);
   if (action === 'freeze-all' && isAdmin() && page === 'inspect-students') showFreezeAll();
   if (action === 'review' && row) showReview(row);
   if (action === 'payout' && row && isAdmin()) showPayout(row);
