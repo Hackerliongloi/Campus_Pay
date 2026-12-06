@@ -25,10 +25,18 @@ exports.protect = async (req, res, next) => {
     return res.status(401).json({ success: false, error: 'Not authorized to access this route' });
   }
 
+  let decoded;
   try {
     // Verify token
     const secret = process.env.JWT_SECRET || 'campus_pay_local_secret_key_123456789';
-    const decoded = jwt.verify(token, secret, req.adminWebSession ? { audience: adminAudience } : undefined);
+    decoded = jwt.verify(token, secret, req.adminWebSession ? { audience: adminAudience } : undefined);
+  } catch {
+    return res.status(401).json({ success: false, error: 'Not authorized to access this route' });
+  }
+  if (typeof decoded?.id !== 'string' || !/^[a-f0-9]{24}$/i.test(decoded.id)) {
+    return res.status(401).json({ success: false, error: 'Not authorized to access this route' });
+  }
+  try {
     if (!req.adminWebSession && decoded.aud === adminAudience) {
       return res.status(401).json({ success: false, error: 'Use the administrator website for this session.' });
     }
@@ -57,7 +65,7 @@ exports.protect = async (req, res, next) => {
     req.auth = decoded;
     next();
   } catch (err) {
-    return res.status(401).json({ success: false, error: 'Not authorized to access this route' });
+    next(err);
   }
 };
 

@@ -492,20 +492,44 @@ function showFrozenWallet(row) {
     (row.kycDocument ? attachment(row.kycDocument, 'Student ID on file') : '<p class="muted">There is no student ID on file.</p>') +
     `<p id="recorded-spend" role="status">Loading recorded canteen spend…</p>
     <form id="edit" class="stack">
-      ${field('Confirmed spent balance (₹)', 'spentBalance', { extra: 'required inputmode="decimal" maxlength="16"' })}
+      ${field('Confirmed spent balance (₹)', 'spentBalance', { extra: 'required inputmode="decimal" maxlength="16" aria-describedby="recorded-spend dialog-error"' })}
       <label class="review-check"><input name="reviewed" type="checkbox" required> I reviewed the student account and its records.</label>
       <div class="actions"><button id="unlock-wallet" type="submit" disabled>Unlock wallet</button></div>
-    </form>`, values => mutate(() => api(`/users/${row._id}/unlock-wallet`, {
-    method: 'POST', body: { reviewed: values.reviewed === 'on', spentBalance: values.spentBalance.trim() },
-  }), 'Student wallet unlocked.'));
+    </form>`, values => {
+    if (recordedPaise === null) return;
+    const amount = values.spentBalance.trim();
+    const [rupeesEntered, paiseEntered = ''] = amount.split('.');
+    const enteredPaise = Number(rupeesEntered) * 100 + Number(paiseEntered.padEnd(2, '0'));
+    if (!/^\d+(?:\.\d{1,2})?$/.test(amount) || !Number.isSafeInteger(enteredPaise) || enteredPaise !== recordedPaise) {
+      issue.textContent = `Enter ${rupees(recordedPaise / 100)} to match the recorded balance.`;
+      spentBalance.setAttribute('aria-invalid', 'true');
+      spentBalance.focus();
+      return;
+    }
+    mutate(() => api(`/users/${row._id}/unlock-wallet`, {
+      method: 'POST', body: { reviewed: values.reviewed === 'on', spentBalance: amount },
+    }), 'Student wallet unlocked.');
+  });
+  let recordedPaise = null;
+  const spentBalance = dialog.querySelector('[name="spentBalance"]');
+  const issue = dialog.querySelector('#dialog-error');
+  spentBalance.closest('label').after(issue);
+  spentBalance.addEventListener('input', () => {
+    issue.textContent = '';
+    spentBalance.removeAttribute('aria-invalid');
+  });
   const recorded = dialog.querySelector('#recorded-spend');
   const unlock = dialog.querySelector('#unlock-wallet');
   api(`/users/${row._id}/fees`).then(result => {
     if (!recorded.isConnected) return;
+    recordedPaise = result.totalPaise;
     recorded.textContent = `Recorded canteen charges on fees: ${rupees(result.totalPaise / 100)}. Enter this amount after checking it.`;
     unlock.disabled = false;
   }).catch(error => {
-    if (recorded.isConnected) recorded.textContent = error.message;
+    if (recorded.isConnected) {
+      recorded.textContent = 'Recorded spend is unavailable.';
+      issue.textContent = error.message;
+    }
   });
 }
 
