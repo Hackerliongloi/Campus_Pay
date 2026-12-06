@@ -3,7 +3,12 @@ const jwt = require('jsonwebtoken');
 const { OAuth2Client } = require('google-auth-library');
 const { rateLimit } = require('express-rate-limit');
 const { createHash, randomBytes } = require('node:crypto');
+const bcrypt = require('bcryptjs');
+const mongoose = require('mongoose');
 const { paymentError } = require('../utils/payment');
+const { protect, authorize } = require('../middleware/auth');
+const { recordAccountEvent } = require('../utils/accountAudit');
+const Notification = require('../models/Notification');
 const googleConfig = require('../config/googleAuth');
 const GoogleSignIn = require('../models/GoogleSignIn');
 const User = require('../models/User');
@@ -51,6 +56,7 @@ module.exports = function googleAuthRouter(generateToken, formatUserResponse) {
     message: { success: false, error: 'Too many sign-in attempts. Try again in a few minutes.' },
   });
   const active = (_req, _res, next) => googleConfig() ? next() : next(paymentError(503, notReady));
+  const mobileAccount = authorize(...mobileRoles);
 
   const sessionFor = async user => {
     if (!user || !mobileRoles.includes(user.role)) {
@@ -60,22 +66,29 @@ module.exports = function googleAuthRouter(generateToken, formatUserResponse) {
     return { success: true, token: generateToken(user), user: await formatUserResponse(user) };
   };
 
-  router.post('/start', active, attempts, async (_req, res, next) => {
+  async function startFlow(req, res, next) {
     try {
       const { clientId, redirectUri } = googleConfig();
       const state = random(), appSecret = random(), nonce = random(), googleVerifier = random();
+      const recovery = req.path === '/mpin/start';
+      if (recovery && !req.user.googleSubject) throw paymentError(409, 'Sign in with Google before resetting your MPIN.');
       await GoogleSignIn.create({ _id: state, appSecretHash: digest(appSecret), nonce, googleVerifier,
-        status: 'pending', expiresAt: new Date(Date.now() + 10 * 60_000) });
+        status: 'pending', expiresAt: new Date(Date.now() + (recovery ? 5 : 10) * 60_000),
+        ...(recovery ? { mpinAccount: req.user._id, mpinSessionVersion: req.user.sessionVersion } : {}),
+      });
       const url = new URL('https://accounts.google.com/o/oauth2/v2/auth');
       url.search = new URLSearchParams({
-        client_id: clientId, redirect_uri: redirectUri, response_type: 'code', scope: 'openid email profile',
+        client_id: clientId, redirect_uri: redirectUri, response_type: 'code',
+        scope: recovery ? 'openid email' : 'openid email profile',
         state, nonce, code_challenge: digest(googleVerifier), code_challenge_method: 'S256', prompt: 'select_account',
       }).toString();
       res.json({ success: true, authorizationUrl: url.href, state, appSecret });
     } catch (err) {
       next(err);
     }
-  });
+  }
+  router.post('/start', active, attempts, startFlow);
+  router.post('/mpin/start', active, attempts, protect, mobileAccount, startFlow);
 
   router.get('/callback', async (req, res, next) => {
     const config = googleConfig();
@@ -113,6 +126,12 @@ module.exports = function googleAuthRouter(generateToken, formatUserResponse) {
           !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
         return returnToApp(res, state, { error: 'failed' });
       }
+      if (flow.mpinAccount && !await User.exists({
+        _id: flow.mpinAccount, googleSubject: profile.sub,
+        sessionVersion: flow.mpinSessionVersion, status: { $ne: 'suspended' },
+      })) {
+        return returnToApp(res, state, { error: 'wrong_account' });
+      }
       const receipt = random();
       const ready = await GoogleSignIn.updateOne({ _id: state, status: 'processing', expiresAt: { $gt: new Date() } }, {
         $set: { status: 'ready', receiptHash: digest(receipt), identity: {
@@ -131,7 +150,7 @@ module.exports = function googleAuthRouter(generateToken, formatUserResponse) {
     if (![state, code, appSecret].every(isCode)) return next(paymentError(400, expired));
     try {
       const flow = await GoogleSignIn.findOneAndDelete({ _id: state, receiptHash: digest(code), appSecretHash: digest(appSecret),
-        status: 'ready', expiresAt: { $gt: new Date() } });
+        status: 'ready', expiresAt: { $gt: new Date() }, mpinAccount: { $exists: false } });
       if (!flow) throw paymentError(401, expired);
       const { identity } = flow;
       const linked = await User.findOne({ googleSubject: identity.subject });
@@ -140,6 +159,46 @@ module.exports = function googleAuthRouter(generateToken, formatUserResponse) {
       if (existing && !mobileRoles.includes(existing.role)) return res.json(await sessionFor(existing));
       if (existing) throw paymentError(409, overlap);
       res.json({ success: true, onboardingToken: signupGrant(identity), email: identity.email, name: identity.name });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/mpin/reset', active, attempts, protect, mobileAccount, async (req, res, next) => {
+    const { state, code, appSecret, mpin } = req.body ?? {};
+    if (typeof mpin !== 'string' || !/^\d{4}$/.test(mpin)) {
+      return next(paymentError(400, 'Enter a four-digit MPIN.'));
+    }
+    if (![state, code, appSecret].every(isCode)) {
+      return next(paymentError(409, 'Verify your Google account again to reset your MPIN.'));
+    }
+    try {
+      const proof = {
+        _id: state, receiptHash: digest(code), appSecretHash: digest(appSecret),
+        status: 'ready', mpinAccount: req.user._id, mpinSessionVersion: req.user.sessionVersion,
+      };
+      const availableProof = await GoogleSignIn.findOne({ ...proof, expiresAt: { $gt: new Date() } })
+        .select('identity.subject').lean();
+      if (!availableProof) throw paymentError(409, 'Google verification expired or was used. Start again.');
+      if (!req.user.googleSubject || availableProof.identity?.subject !== req.user.googleSubject) {
+        throw paymentError(409, 'Use the Google account you signed in with.');
+      }
+      const hashed = await bcrypt.hash(mpin, 10);
+      await mongoose.connection.transaction(async session => {
+        const flow = await GoogleSignIn.findOneAndDelete({
+          ...proof, expiresAt: { $gt: new Date() }, 'identity.subject': req.user.googleSubject,
+        }, { session });
+        if (!flow) throw paymentError(409, 'Google verification expired or was used. Start again.');
+        const changed = await User.updateOne({
+          _id: req.user._id, status: { $ne: 'suspended' }, sessionVersion: req.user.sessionVersion,
+          googleSubject: req.user.googleSubject,
+        }, { $set: { mpin: hashed } }, { session });
+        if (!changed.matchedCount) throw paymentError(409, 'Your account changed. Sign in again.');
+        await recordAccountEvent({ account: req.user._id, actor: req.user._id, action: 'Transaction MPIN reset' }, session);
+        await Notification.create([{ recipient: req.user._id, type: 'system',
+          title: 'Transaction MPIN changed', message: 'Your transaction MPIN was reset after Google verification.' }], { session });
+      });
+      res.json({ success: true });
     } catch (err) {
       next(err);
     }

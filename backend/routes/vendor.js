@@ -176,15 +176,16 @@ router.post('/redeem', protect, authorize('vendor'), async (req, res, next) => {
         }
       }
 
-      const current = await User.findById(vendor.id).session(session);
+      const current = await User.findById(vendor.id).select('+mpin').session(session);
       if (!current || current.kycStatus !== 'approved' || current.status !== 'active') {
         throw paymentError(403, 'An active, verified vendor account is required.');
       }
+      if (current.mpin !== vendor.mpin) throw paymentError(401, 'Incorrect security MPIN.');
       const { accountNo, ifsc, bankName } = current.bankDetails || {};
       if (!accountNo || !ifsc || !bankName) throw paymentError(400, 'Save your bank details before requesting a payout.');
 
       const updated = await User.findOneAndUpdate(
-        { _id: vendor.id, status: 'active', kycStatus: 'approved', ...balanceAtLeast('walletBalance', rupees) },
+        { _id: vendor.id, status: 'active', kycStatus: 'approved', mpin: vendor.mpin, ...balanceAtLeast('walletBalance', rupees) },
         adjustBalance({ walletBalance: -rupees }), { new: true, session }
       );
       if (!updated) throw paymentError(400, 'The payout exceeds your available balance.');
@@ -266,10 +267,15 @@ router.post('/refund-student', protect, authorize('vendor'), async (req, res, ne
 
       const rupees = paise / 100;
       const updated = await User.findOneAndUpdate(
-        { _id: vendor.id, status: 'active', kycStatus: 'approved', ...balanceAtLeast('walletBalance', rupees) },
+        { _id: vendor.id, status: 'active', kycStatus: 'approved', mpin: vendor.mpin, ...balanceAtLeast('walletBalance', rupees) },
         adjustBalance({ walletBalance: -rupees }), { new: true, session }
       );
-      if (!updated) throw paymentError(400, 'Insufficient vendor wallet balance.');
+      if (!updated) {
+        if (!await User.exists({ _id: vendor.id, mpin: vendor.mpin }).session(session)) {
+          throw paymentError(401, 'Incorrect security MPIN.');
+        }
+        throw paymentError(400, 'Insufficient vendor wallet balance.');
+      }
       const credited = await InstituteFund.updateOne({ _id: institute.id }, adjustBalance({ balance: rupees }), { session });
       if (!credited.modifiedCount) throw paymentError(409, 'Institute fund is unavailable.');
 

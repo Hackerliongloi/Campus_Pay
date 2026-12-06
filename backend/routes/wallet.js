@@ -75,7 +75,7 @@ router.post('/transfer', protect, authorize('student'), async (req, res, next) =
 
       const paise = bill ? toPaise(bill.amount) : amountPaise;
       const rupees = paise / 100;
-      await lockStudentWallet(sender.id, session, { status: 'active', kycStatus: 'approved' });
+      await lockStudentWallet(sender.id, session, { status: 'active', kycStatus: 'approved', mpin: sender.mpin });
       const paidAt = new Date();
       const spentPaise = await getStudentDailySpending(sender._id, studentSpendingDay(paidAt), session);
       if (paise > Math.max(0, STUDENT_DAILY_LIMIT_PAISE - spentPaise)) {
