@@ -216,18 +216,19 @@ router.post('/users/status', async (req, res, next) => {
 router.post('/users/:id/unlock-wallet', authorize('subadmin'), async (req, res, next) => {
   try {
     const { id } = req.params;
-    const { reviewed, spentBalance } = req.body;
+    const { reviewed, amountPaid } = req.body;
     if (!validId(id)) throw paymentError(404, 'Student not found.');
     if (reviewed !== true) throw paymentError(400, 'Confirm that you reviewed the student account.');
-    const entered = typeof spentBalance === 'string' || typeof spentBalance === 'number' ? String(spentBalance).trim() : '';
-    const enteredPaise = /^0+(?:\.0{1,2})?$/.test(entered) ? 0 : toPaise(entered);
-    if (enteredPaise === null) throw paymentError(400, 'Enter the confirmed spent balance in rupees.');
+    const entered = typeof amountPaid === 'string' || typeof amountPaid === 'number' ? String(amountPaid).trim() : '';
+    const paidPaise = /^0+(?:\.0{1,2})?$/.test(entered) ? 0 : toPaise(entered);
+    if (paidPaise === null) throw paymentError(400, 'Enter the amount the student already paid to the institute.');
 
-    const account = await mongoose.connection.transaction(async session => {
+    const result = await mongoose.connection.transaction(async session => {
       const student = await User.findOne({ _id: id, role: 'student', status: 'frozen' }).session(session);
       if (!student) throw paymentError(409, 'This wallet is no longer frozen. Refresh the queue.');
-      if (await getStudentFeeTotal(student._id, session) !== enteredPaise) {
-        throw paymentError(409, 'The entered spend differs from the canteen ledger. Check the recorded amount and try again.');
+      const currentFeePaise = await getStudentFeeTotal(student._id, session);
+      if (paidPaise > Math.max(0, currentFeePaise)) {
+        throw paymentError(409, 'The payment exceeds the outstanding canteen fees. Reopen this review to see the latest balance.');
       }
 
       const oldFreezeReset = student.kycStatus === 'rejected' &&
@@ -244,15 +245,27 @@ router.post('/users/:id/unlock-wallet', authorize('subadmin'), async (req, res, 
       const unlocked = await User.findOneAndUpdate({ _id: student._id, status: 'frozen' },
         { $set: update, $unset: { walletReviewDocument: 1 } }, { new: true, session }).select('name status kycStatus');
       if (!unlocked) throw paymentError(409, 'The account changed. Refresh the queue.');
+      let payment;
+      if (paidPaise > 0) {
+        [payment] = await Transaction.create([{
+          sender: student._id, type: 'fee_payment', amount: paidPaise / 100,
+          feeAdjustmentPaise: -paidPaise, description: 'Canteen fee payment to the institute',
+        }], { session });
+      }
       await recordAccountEvent({ account: unlocked.id, actor: req.user.id,
-        action: 'Wallet unlocked after account and spend review', from: 'frozen', to: 'active', amountPaise: enteredPaise }, session);
+        action: payment ? 'Wallet unlocked and institute fee payment recorded' : 'Wallet unlocked after account review',
+        from: 'frozen', to: 'active',
+        ...(payment ? { amountPaise: paidPaise, reference: payment.transaction_id } : {}),
+      }, session);
       await Notification.create([{
         recipient: unlocked.id, title: 'Student wallet unlocked',
-        message: 'Your account and spending were reviewed. Your wallet is active again.', type: 'system',
+        message: payment ? `Your wallet is active again. ₹${payment.amount.toFixed(2)} was applied to your canteen fees.`
+          : 'Your account was reviewed and your wallet is active again.',
+        type: 'system',
       }], { session });
-      return unlocked;
+      return { user: unlocked, paidPaise, totalPaise: currentFeePaise - paidPaise };
     });
-    res.json({ success: true, user: account });
+    res.json({ success: true, ...result });
   } catch (err) {
     next(err);
   }

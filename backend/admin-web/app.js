@@ -27,6 +27,7 @@ const accessibleRoutes = () => isAdmin() ? routes : subadminRoutes;
 const usesServerPaging = () => !isAdmin() && ['directory', 'reviews', 'frozen'].includes(page);
 const labels = {
   add_institute_funds: 'Treasury addition', redeem: 'Bank payout', pay: 'Payment', refund: 'Refund',
+  fee_payment: 'Institute fee payment',
   add: 'Balance addition', send: 'Transfer', kyc: 'Identity review', system: 'System', complaint: 'Support',
   active: 'Active', frozen: 'Wallet frozen', suspended: 'Suspended', approved: 'Approved', pending: 'Pending',
   success: 'Completed', failed: 'Declined', resolved: 'Resolved', open: 'Open', rejected: 'Needs new ID',
@@ -426,7 +427,7 @@ function showAccount(row) {
   if (row.role === 'student') {
     const text = document.querySelector('#fee-total');
     api(`/users/${row._id}/fees`).then(result => {
-      text.textContent = `Canteen charges on fees: ${rupees(result.totalPaise / 100)}`;
+      text.textContent = `Canteen fee balance: ${rupees(result.totalPaise / 100)}`;
     }).catch(error => { text.textContent = error.message; });
   }
 }
@@ -452,7 +453,7 @@ async function renderInspection(id, role, version) {
   const accountSummary = details(detail('Name', account.name), detail('Email', account.email),
     detail('Access', label(account.status)), detail('Identity', label(account.kycStatus)),
     ...(account.role === 'student' ? [
-      detail('Canteen charges on fees', rupees(totalPaise / 100)),
+      detail('Canteen fee balance', rupees(totalPaise / 100)),
       detail('Spent today', rupees(dailySpentPaise / 100)),
       detail('Daily limit', rupees(limitPaise / 100)),
       detail('Remaining today', rupees(Math.max(0, limitPaise - dailySpentPaise) / 100)),
@@ -490,44 +491,62 @@ function showFrozenWallet(row) {
     detail('Identity status', label(row.kycStatus))) +
     '<h3>Student ID on file</h3>' +
     (row.kycDocument ? attachment(row.kycDocument, 'Student ID on file') : '<p class="muted">There is no student ID on file.</p>') +
-    `<p id="recorded-spend" role="status">Loading recorded canteen spend…</p>
+    `<p id="fee-balance" role="status">Loading canteen fee balance…</p>
     <form id="edit" class="stack">
-      ${field('Confirmed spent balance (₹)', 'spentBalance', { extra: 'required inputmode="decimal" maxlength="16" aria-describedby="recorded-spend dialog-error"' })}
-      <label class="review-check"><input name="reviewed" type="checkbox" required> I reviewed the student account and its records.</label>
-      <div class="actions"><button id="unlock-wallet" type="submit" disabled>Unlock wallet</button></div>
+      ${field('Amount paid to the institute (₹)', 'amountPaid', { extra: 'required inputmode="decimal" maxlength="16" aria-describedby="fee-balance payment-hint dialog-error"' })}
+      <p id="payment-hint" class="muted">Enter the amount already received by the institute, or 0 if no payment was made.</p>
+      <p id="remaining-fees" role="status"></p>
+      <label class="review-check"><input name="reviewed" type="checkbox" required> I reviewed the student’s records and confirmed the amount received.</label>
+      <div class="actions"><button id="unlock-wallet" type="submit" disabled>Save and unlock wallet</button></div>
     </form>`, values => {
-    if (recordedPaise === null) return;
-    const amount = values.spentBalance.trim();
-    const [rupeesEntered, paiseEntered = ''] = amount.split('.');
-    const enteredPaise = Number(rupeesEntered) * 100 + Number(paiseEntered.padEnd(2, '0'));
-    if (!/^\d+(?:\.\d{1,2})?$/.test(amount) || !Number.isSafeInteger(enteredPaise) || enteredPaise !== recordedPaise) {
-      issue.textContent = `Enter ${rupees(recordedPaise / 100)} to match the recorded balance.`;
-      spentBalance.setAttribute('aria-invalid', 'true');
-      spentBalance.focus();
+    if (feePaise === null) return;
+    const amount = values.amountPaid.trim();
+    const paidPaise = parseAmount(amount);
+    if (paidPaise === null || paidPaise > Math.max(0, feePaise)) {
+      issue.textContent = paidPaise === null ? 'Enter an amount in rupees with up to two decimal places.'
+        : `The payment cannot exceed ${rupees(Math.max(0, feePaise) / 100)} outstanding.`;
+      amountPaid.setAttribute('aria-invalid', 'true');
+      amountPaid.focus();
       return;
     }
     mutate(() => api(`/users/${row._id}/unlock-wallet`, {
-      method: 'POST', body: { reviewed: values.reviewed === 'on', spentBalance: amount },
-    }), 'Student wallet unlocked.');
+      method: 'POST', body: { reviewed: values.reviewed === 'on', amountPaid: amount },
+    }), result => result.paidPaise
+      ? `Recorded ${rupees(result.paidPaise / 100)} paid to the institute and unlocked the wallet.`
+      : 'Student wallet unlocked.');
   });
-  let recordedPaise = null;
-  const spentBalance = dialog.querySelector('[name="spentBalance"]');
+  const parseAmount = amount => {
+    if (!/^\d+(?:\.\d{1,2})?$/.test(amount)) return null;
+    const [rupeesEntered, paiseEntered = ''] = amount.split('.');
+    const enteredPaise = Number(rupeesEntered) * 100 + Number(paiseEntered.padEnd(2, '0'));
+    return Number.isSafeInteger(enteredPaise) ? enteredPaise : null;
+  };
+  let feePaise = null;
+  const amountPaid = dialog.querySelector('[name="amountPaid"]');
   const issue = dialog.querySelector('#dialog-error');
-  spentBalance.closest('label').after(issue);
-  spentBalance.addEventListener('input', () => {
+  const remaining = dialog.querySelector('#remaining-fees');
+  const recorded = dialog.querySelector('#fee-balance');
+  amountPaid.closest('label').after(issue);
+  const preview = () => {
+    const paidPaise = parseAmount(amountPaid.value.trim());
+    remaining.textContent = feePaise !== null && paidPaise !== null && paidPaise <= Math.max(0, feePaise)
+      ? `Balance after payment: ${rupees((feePaise - paidPaise) / 100)}` : '';
+  };
+  amountPaid.addEventListener('input', () => {
     issue.textContent = '';
-    spentBalance.removeAttribute('aria-invalid');
+    amountPaid.removeAttribute('aria-invalid');
+    preview();
   });
-  const recorded = dialog.querySelector('#recorded-spend');
   const unlock = dialog.querySelector('#unlock-wallet');
   api(`/users/${row._id}/fees`).then(result => {
     if (!recorded.isConnected) return;
-    recordedPaise = result.totalPaise;
-    recorded.textContent = `Recorded canteen charges on fees: ${rupees(result.totalPaise / 100)}. Enter this amount after checking it.`;
+    feePaise = result.totalPaise;
+    recorded.textContent = `Current canteen fee balance: ${rupees(feePaise / 100)}`;
     unlock.disabled = false;
+    preview();
   }).catch(error => {
     if (recorded.isConnected) {
-      recorded.textContent = 'Recorded spend is unavailable.';
+      recorded.textContent = 'The canteen fee balance is unavailable.';
       issue.textContent = error.message;
     }
   });

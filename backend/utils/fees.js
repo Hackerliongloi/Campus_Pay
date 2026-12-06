@@ -32,7 +32,7 @@ const getStudentFeeTotal = async (studentId, session) => {
     { $match: {
       feeAdjustmentPaise: { $type: 'number' },
       status: 'success',
-      $or: [{ sender: studentId, type: 'pay' }, { receiver: studentId, type: 'refund' }],
+      $or: [{ sender: studentId, type: { $in: ['pay', 'fee_payment'] } }, { receiver: studentId, type: 'refund' }],
     } },
     { $group: { _id: null, totalPaise: { $sum: '$feeAdjustmentPaise' } } },
   ]).session(session || null);

@@ -9,7 +9,8 @@ async function recordAccountEvent(event, session) {
 
 const size = 40;
 const recent = { createdAt: -1, _id: -1 };
-const txActions = { pay: 'Payment', refund: 'Refund', redeem: 'Payout requested', send: 'Transfer', add: 'Balance added' };
+const txActions = { pay: 'Payment', refund: 'Refund', redeem: 'Payout requested', send: 'Transfer',
+  add: 'Balance added', fee_payment: 'Institute fee payment' };
 
 async function inspectActivity(account) {
   const [changes, transactions, bills, tickets] = await Promise.all([

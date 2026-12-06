@@ -43,7 +43,7 @@ function statementWriter(user, totalPaise) {
       label(`Generated ${date.format(new Date())} (IST)`, margin, 115, { width });
       doc.roundedRect(margin, 138, width, 45, 7).fill('#EDF3FF');
       doc.fillColor(ink).font('Helvetica-Bold').fontSize(11);
-      label(`Canteen charges recorded on fees: INR ${number.format(totalPaise / 100)}`, margin + 12, 156, { width: width - 24 });
+      label(`Canteen fee balance: INR ${number.format(totalPaise / 100)}`, margin + 12, 156, { width: width - 24 });
     }
 
     rowY = first ? 202 : 110;
@@ -68,7 +68,8 @@ function statementWriter(user, totalPaise) {
     }
     const debit = String(row.sender?._id) === String(user._id);
     const other = debit ? row.receiver?.name : row.sender?.name;
-    const action = row.type === 'refund' ? 'Refund' : row.type === 'pay' ? 'Payment' : 'Transfer';
+    const actions = { refund: 'Refund', pay: 'Payment', fee_payment: 'Institute fee payment' };
+    const action = actions[row.type] || 'Transfer';
     const timestamp = new Date(row.createdAt);
     const signedAmount = `${debit ? '-' : '+'}${number.format(row.amount)}`;
     const fee = typeof row.feeAdjustmentPaise === 'number'

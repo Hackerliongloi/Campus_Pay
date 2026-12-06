@@ -34,7 +34,7 @@ const TransactionSchema = new mongoose.Schema({
   },
   type: {
     type: String,
-    enum: ['pay', 'add', 'send', 'redeem', 'add_institute_funds', 'refund'],
+    enum: ['pay', 'add', 'send', 'redeem', 'add_institute_funds', 'refund', 'fee_payment'],
     required: [true, 'Please add transaction type'],
   },
   status: {
