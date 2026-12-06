@@ -49,6 +49,7 @@ const UserSchema = new mongoose.Schema({
   },
   walletActivityVersion: { type: Number, default: 0, select: false },
   walletReviewDocument: String,
+  restoreFrozenWalletOnUnsuspend: Boolean,
   mpin: {
     type: String,
     select: false, // Don't return MPIN by default
@@ -108,6 +109,7 @@ const UserSchema = new mongoose.Schema({
 });
 
 UserSchema.index({ 'passwordReset.digest': 1 }, { sparse: true });
+UserSchema.index({ role: 1, status: 1, _id: 1 });
 
 // Hash password before saving
 UserSchema.pre('save', async function (next) {

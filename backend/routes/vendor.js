@@ -9,6 +9,7 @@ const { protect, authorize } = require('../middleware/auth');
 const mongoose = require('mongoose');
 const Bill = require('../models/Bill');
 const InstituteFund = require('../models/InstituteFund');
+const { recordAccountEvent } = require('../utils/accountAudit');
 const { notifyKycReviewers } = require('../utils/kyc');
 const { getInstituteFund } = require('../utils/fund');
 const { toPaise, paymentError, validId, balanceAtLeast, adjustBalance, lockStudentWallet } = require('../utils/payment');
@@ -64,11 +65,14 @@ router.post('/bank-details', protect, authorize('vendor'), async (req, res) => {
       return res.status(403).json({ success: false, error: 'An active, verified vendor account is required.' });
     }
 
-    const user = await User.findByIdAndUpdate(
-      req.user.id,
-      { bankDetails: { accountNo, ifsc, bankName } },
-      { new: true }
-    );
+    const user = await mongoose.connection.transaction(async session => {
+      const updated = await User.findOneAndUpdate({ _id: req.user.id, role: 'vendor', status: 'active', kycStatus: 'approved' },
+        { $set: { bankDetails: { accountNo, ifsc, bankName } } }, { new: true, session });
+      if (!updated) return null;
+      await recordAccountEvent({ account: updated.id, actor: req.user.id, action: 'Bank details updated' }, session);
+      return updated;
+    });
+    if (!user) return res.status(403).json({ success: false, error: 'An active, verified vendor account is required.' });
 
     res.status(200).json({
       success: true,
@@ -88,18 +92,22 @@ router.post('/upload-kyc', protect, authorize('vendor'), upload.single('kycDocum
   try {
     if (!req.file) throw paymentError(400, 'Choose an identity document to upload.');
     const kycDocument = req.file.path?.startsWith('http') ? req.file.path : `/uploads/${req.file.filename}`;
-    const updated = await User.findOneAndUpdate(
-      { _id: req.user.id, $or: [
-        { kycStatus: 'rejected' },
-        { kycStatus: 'pending', kycDocument: { $in: ['', null] } },
-      ] },
-      {
-        $set: { kycStatus: 'pending', kycDocument, kycVerifiedBy: null, kycSubmittedAt: new Date(), kycRejectionReason: '' },
-        $unset: { kycReviewedAt: '' },
-      },
-      { new: true }
-    );
-    if (!updated) throw paymentError(409, 'Your document is already under review or approved.');
+    const updated = await mongoose.connection.transaction(async session => {
+      const account = await User.findOneAndUpdate(
+        { _id: req.user.id, $or: [
+          { kycStatus: 'rejected' },
+          { kycStatus: 'pending', kycDocument: { $in: ['', null] } },
+        ] },
+        {
+          $set: { kycStatus: 'pending', kycDocument, kycVerifiedBy: null, kycSubmittedAt: new Date(), kycRejectionReason: '' },
+          $unset: { kycReviewedAt: '' },
+        },
+        { new: true, session }
+      );
+      if (!account) throw paymentError(409, 'Your document is already under review or approved.');
+      await recordAccountEvent({ account: account.id, actor: account.id, action: 'Identity document submitted' }, session);
+      return account;
+    });
     await notifyKycReviewers(updated);
     res.json({ success: true, kycStatus: updated.kycStatus, kycDocument });
   } catch (err) {
@@ -176,7 +184,7 @@ router.post('/redeem', protect, authorize('vendor'), async (req, res, next) => {
       if (!accountNo || !ifsc || !bankName) throw paymentError(400, 'Save your bank details before requesting a payout.');
 
       const updated = await User.findOneAndUpdate(
-        { _id: vendor.id, ...balanceAtLeast('walletBalance', rupees) },
+        { _id: vendor.id, status: 'active', kycStatus: 'approved', ...balanceAtLeast('walletBalance', rupees) },
         adjustBalance({ walletBalance: -rupees }), { new: true, session }
       );
       if (!updated) throw paymentError(400, 'The payout exceeds your available balance.');
@@ -252,13 +260,13 @@ router.post('/refund-student', protect, authorize('vendor'), async (req, res, ne
       if (paise > paidPaise - payment.refundedPaise) {
         throw paymentError(400, 'Refund amount exceeds the remaining amount on this payment.');
       }
-      await lockStudentWallet(payment.sender, session, { status: { $ne: 'frozen' } });
+      await lockStudentWallet(payment.sender, session, { status: 'active' });
       payment.refundedPaise += paise;
       await payment.save({ session });
 
       const rupees = paise / 100;
       const updated = await User.findOneAndUpdate(
-        { _id: vendor.id, ...balanceAtLeast('walletBalance', rupees) },
+        { _id: vendor.id, status: 'active', kycStatus: 'approved', ...balanceAtLeast('walletBalance', rupees) },
         adjustBalance({ walletBalance: -rupees }), { new: true, session }
       );
       if (!updated) throw paymentError(400, 'Insufficient vendor wallet balance.');

@@ -2,6 +2,8 @@ const express = require('express');
 const router = express.Router();
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
+const mongoose = require('mongoose');
+const { recordAccountEvent } = require('../utils/accountAudit');
 const bcrypt = require('bcryptjs');
 const User = require('../models/User');
 const { notifyKycReviewers } = require('../utils/kyc');
@@ -485,10 +487,15 @@ router.post('/reset-password', async (req, res, next) => {
     if (!user) return res.status(400).json({ success: false, error: 'This reset link is invalid or expired.' });
 
     const password = await bcrypt.hash(newPassword, 10);
-    const result = await User.updateOne(
-      { ...lookup, _id: user._id, 'passwordReset.expiresAt': { $gt: new Date() } },
-      { $set: { password }, $inc: { sessionVersion: 1 }, $unset: { passwordReset: '' } }
-    );
+    const result = await mongoose.connection.transaction(async session => {
+      const updated = await User.updateOne(
+        { ...lookup, _id: user._id, 'passwordReset.expiresAt': { $gt: new Date() } },
+        { $set: { password }, $inc: { sessionVersion: 1 }, $unset: { passwordReset: '' } },
+        { session }
+      );
+      if (updated.modifiedCount) await recordAccountEvent({ account: user._id, actor: user._id, action: 'Password reset' }, session);
+      return updated;
+    });
     if (!result.modifiedCount) return res.status(400).json({ success: false, error: 'This reset link is invalid or expired.' });
     res.json({ success: true });
   } catch (err) {
@@ -520,11 +527,17 @@ router.put('/update-profile', protect, upload.single('profileImage'), async (req
       return res.status(400).json({ success: false, error: 'Please provide name or profile image to update' });
     }
 
-    const user = await User.findByIdAndUpdate(
-      req.user.id,
-      { $set: updateData },
-      { new: true }
-    );
+    const user = await mongoose.connection.transaction(async session => {
+      const updated = await User.findByIdAndUpdate(req.user.id, { $set: updateData }, { new: true, session });
+      if (!updated) return null;
+      await recordAccountEvent({
+        account: updated.id, actor: req.user.id,
+        action: updateData.name && updateData.profileImage ? 'Name and profile photo updated'
+          : updateData.profileImage ? 'Profile photo updated' : 'Account name updated',
+      }, session);
+      return updated;
+    });
+    if (!user) return res.status(404).json({ success: false, error: 'User not found.' });
 
     res.status(200).json({
       success: true,

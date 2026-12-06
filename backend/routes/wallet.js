@@ -12,7 +12,8 @@ const InstituteFund = require('../models/InstituteFund');
 const { getInstituteFund } = require('../utils/fund');
 const { notifyKycReviewers } = require('../utils/kyc');
 const { statementWriter } = require('../utils/statement');
-const { getStudentFeeTotal } = require('../utils/fees');
+const { recordAccountEvent } = require('../utils/accountAudit');
+const { getStudentFeeTotal, STUDENT_LIMIT_PAISE } = require('../utils/fees');
 const { toPaise, paymentError, validId, balanceAtLeast, adjustBalance, lockStudentWallet } = require('../utils/payment');
 
 router.get('/bills/:id', protect, authorize('student', 'vendor'), async (req, res, next) => {
@@ -81,6 +82,10 @@ router.post('/transfer', protect, authorize('student'), async (req, res, next) =
       });
 
       await lockStudentWallet(sender.id, session, { status: 'active', kycStatus: 'approved' });
+      const spentPaise = await getStudentFeeTotal(sender._id, session);
+      if (paise > Math.max(0, STUDENT_LIMIT_PAISE - spentPaise)) {
+        throw paymentError(409, 'This payment exceeds your ₹80 canteen limit.');
+      }
       if (bill) {
         const claimed = await Bill.updateOne(
           { _id: bill.id, payment: null, canceledAt: null, expiresAt: { $gt: new Date() } },
@@ -113,7 +118,8 @@ router.post('/transfer', protect, authorize('student'), async (req, res, next) =
 router.get('/fees', protect, authorize('student'), async (req, res, next) => {
   try {
     const totalPaise = await getStudentFeeTotal(req.user._id);
-    res.json({ success: true, totalPaise });
+    res.json({ success: true, totalPaise, limitPaise: STUDENT_LIMIT_PAISE,
+      remainingPaise: Math.max(0, STUDENT_LIMIT_PAISE - totalPaise) });
   } catch (err) {
     next(err);
   }
@@ -156,20 +162,24 @@ router.post('/kyc-upload', protect, authorize('student'), upload.single('kycDocu
     if (!req.file) throw paymentError(400, 'Select a student ID to upload.');
     const kycDocument = req.file.path?.startsWith('http') ? req.file.path : `/uploads/${req.file.filename}`;
     const frozen = req.user.status === 'frozen';
-    const updated = await User.findOneAndUpdate(
-      { _id: req.user.id, status: req.user.status, $or: [
-        { kycStatus: 'rejected' },
-        { kycStatus: 'pending', kycDocument: { $in: ['', null] } },
-        ...(frozen ? [{ walletReviewDocument: { $exists: false } }] : []),
-      ] },
-      {
-        $set: { kycStatus: 'pending', kycDocument, kycVerifiedBy: null, kycSubmittedAt: new Date(), kycRejectionReason: '',
-          ...(frozen ? { walletReviewDocument: kycDocument } : {}) },
-        $unset: { kycReviewedAt: '' },
-      },
-      { new: true }
-    );
-    if (!updated) throw paymentError(409, 'Your student ID is already under review or approved.');
+    const updated = await mongoose.connection.transaction(async session => {
+      const account = await User.findOneAndUpdate(
+        { _id: req.user.id, status: req.user.status, $or: [
+          { kycStatus: 'rejected' },
+          { kycStatus: 'pending', kycDocument: { $in: ['', null] } },
+          ...(frozen ? [{ walletReviewDocument: { $exists: false } }] : []),
+        ] },
+        {
+          $set: { kycStatus: 'pending', kycDocument, kycVerifiedBy: null, kycSubmittedAt: new Date(), kycRejectionReason: '',
+            ...(frozen ? { walletReviewDocument: kycDocument } : {}) },
+          $unset: { kycReviewedAt: '' },
+        },
+        { new: true, session }
+      );
+      if (!account) throw paymentError(409, 'Your student ID is already under review or approved.');
+      await recordAccountEvent({ account: account.id, actor: account.id, action: frozen ? 'ID submitted for wallet unlock' : 'Identity document submitted' }, session);
+      return account;
+    });
     await notifyKycReviewers(updated);
     res.json({ success: true });
   } catch (err) {

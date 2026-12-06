@@ -4,8 +4,10 @@ const User = require('../models/User');
 const Transaction = require('../models/Transaction');
 const Complaint = require('../models/Complaint');
 const Notification = require('../models/Notification');
+const AccountEvent = require('../models/AccountEvent');
 const bcrypt = require('bcryptjs');
-const { getStudentFeeTotal } = require('../utils/fees');
+const { getStudentFeeTotal, STUDENT_LIMIT_PAISE } = require('../utils/fees');
+const { recordAccountEvent, inspectActivity } = require('../utils/accountAudit');
 const { validId, paymentError, toPaise, adjustBalance } = require('../utils/payment');
 const mongoose = require('mongoose');
 const { protect, authorize } = require('../middleware/auth');
@@ -43,6 +45,7 @@ router.get('/users', async (req, res) => {
 
     if (isSubadmin && view === 'reviews') {
       query.kycStatus = 'pending';
+      query.status = { $ne: 'suspended' };
       query.kycDocument = { $exists: true, $nin: ['', null] };
       query.$and = [{ $or: [{ status: { $ne: 'frozen' } }, { $expr: { $eq: ['$kycDocument', '$walletReviewDocument'] } }] }];
     }
@@ -90,70 +93,120 @@ router.get('/users/:id/fees', async (req, res, next) => {
     if (!validId(req.params.id)) throw paymentError(404, 'Student not found.');
     const student = await User.findOne({ _id: req.params.id, role: 'student' }).select('_id');
     if (!student) throw paymentError(404, 'Student not found.');
-    res.json({ success: true, totalPaise: await getStudentFeeTotal(student._id) });
+    res.json({ success: true, totalPaise: await getStudentFeeTotal(student._id), limitPaise: STUDENT_LIMIT_PAISE });
   } catch (err) {
     next(err);
   }
 });
 
-// @desc    Freeze / Suspend / Activate user accounts
-// @route   POST /api/admin/users/status
-router.post('/users/status', async (req, res) => {
+const freezeStudentWallet = {
+  $set: { status: 'frozen', kycStatus: 'rejected', kycRejectionReason: 'Upload a new student ID for a wallet review.' },
+  $unset: { kycReviewedAt: 1, kycVerifiedBy: 1, walletReviewDocument: 1 },
+};
+const freezeNotification = recipient => ({
+  recipient,
+  title: 'Student wallet frozen',
+  message: 'Upload a new student ID in the app so a sub-admin can review and unlock your wallet.',
+  type: 'system',
+});
+
+router.get('/users/:id/inspection', authorize('admin'), async (req, res, next) => {
+  try {
+    if (!validId(req.params.id)) throw paymentError(404, 'Account not found.');
+    const account = await User.findOne({ _id: req.params.id, role: { $in: ['student', 'vendor'] } })
+      .select('name email role status kycStatus walletBalance createdAt restoreFrozenWalletOnUnsuspend').lean();
+    if (!account) throw paymentError(404, 'Account not found.');
+    const [activity, totalPaise] = await Promise.all([
+      inspectActivity(account), account.role === 'student' ? getStudentFeeTotal(account._id) : null,
+    ]);
+    res.json({ success: true, account, activity, totalPaise, limitPaise: STUDENT_LIMIT_PAISE });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/users/freeze-all', authorize('admin'), async (req, res, next) => {
+  if (req.body.confirm !== true) return res.status(400).json({ success: false, error: 'Confirm the bulk wallet freeze first.' });
+  const started = new Date();
+  let frozen = 0;
+  let lastId;
+  try {
+    const eligible = { role: 'student', status: 'active', createdAt: { $lte: started } };
+    for (;;) {
+      const batch = await User.find({ ...eligible, ...(lastId ? { _id: { $gt: lastId } } : {}) })
+        .select('_id').sort({ _id: 1 }).limit(100).lean();
+      if (!batch.length) break;
+      lastId = batch.at(-1)._id;
+      frozen += await mongoose.connection.transaction(async session => {
+        const match = { ...eligible, _id: { $in: batch.map(row => row._id) } };
+        const students = await User.find(match).select('_id').session(session).lean();
+        if (!students.length) return 0;
+        await User.updateMany(match, freezeStudentWallet, { session });
+        await Notification.insertMany(students.map(student => freezeNotification(student._id)), { session });
+        await AccountEvent.insertMany(students.map(student => ({
+          account: student._id, actor: req.user.id, action: 'Wallet frozen in bulk', from: 'active', to: 'frozen',
+        })), { session });
+        return students.length;
+      });
+    }
+    res.json({ success: true, frozen, message: `${frozen} student wallet${frozen === 1 ? '' : 's'} frozen.` });
+  } catch (err) {
+    if (frozen) return res.status(503).json({ success: false, frozen,
+      error: `${frozen} student wallets were frozen before the operation stopped. Retry to freeze any remaining active student wallets.` });
+    next(err);
+  }
+});
+
+router.post('/users/status', async (req, res, next) => {
   try {
     const { userId, status, expectedStatus } = req.body;
     const states = ['active', 'suspended', 'frozen'];
     if (!validId(userId) || !states.includes(status) || (expectedStatus !== undefined && !states.includes(expectedStatus))) {
-      return res.status(400).json({ success: false, error: 'Invalid account status update.' });
+      throw paymentError(400, 'Invalid account status update.');
     }
 
-    const match = { _id: userId };
-    if (req.user.role === 'subadmin') match.role = 'student';
-    const target = await User.findOne(match).select('status role');
-    if (!target) return res.status(404).json({ success: false, error: 'User not found.' });
+    const match = { _id: userId, ...(req.user.role === 'subadmin' ? { role: 'student' } : {}) };
+    const target = await User.findOne(match).select('name email status role restoreFrozenWalletOnUnsuspend');
+    if (!target) throw paymentError(404, 'User not found.');
     if (expectedStatus !== undefined && expectedStatus !== target.status) {
-      return res.status(409).json({ success: false, error: 'The account changed. Refresh the directory before trying again.' });
+      throw paymentError(409, 'The account changed. Refresh the directory before trying again.');
     }
-    const freezingStudent = target.role === 'student' && status === 'frozen' && target.status !== 'frozen';
-    if (freezingStudent && req.user.role !== 'admin') {
-      return res.status(403).json({ success: false, error: 'Only an admin can freeze a student wallet.' });
-    }
-    if (freezingStudent && target.status !== 'active') {
-      return res.status(409).json({ success: false, error: 'Only an active student wallet can be frozen.' });
-    }
-    if (target.role === 'student' && target.status === 'frozen') {
-      return res.status(409).json({ success: false, error: 'A sub-admin must approve a newly submitted ID to unlock this wallet.' });
+    if (status === target.status) return res.json({ success: true, user: target });
+    const student = target.role === 'student';
+    const freezesStudent = student && status === 'frozen';
+    if (freezesStudent && req.user.role !== 'admin') throw paymentError(403, 'Only an admin can freeze a student wallet.');
+    if (freezesStudent && target.status !== 'active') throw paymentError(409, 'Only an active student wallet can be frozen.');
+    if (student && target.status === 'frozen' && (status !== 'suspended' || req.user.role !== 'admin')) {
+      throw paymentError(409, 'A sub-admin must approve a newly submitted ID to unlock this wallet.');
     }
 
-    const user = await User.findOneAndUpdate(
-      { ...match, status: target.status },
-      freezingStudent ? {
-        $set: { status, kycStatus: 'rejected', kycRejectionReason: 'Upload a new student ID for a wallet review.' },
-        $unset: { kycReviewedAt: 1, kycVerifiedBy: 1, walletReviewDocument: 1 },
-      } : { $set: { status } }, { new: true }
-    ).select('name email role status');
-    if (!user) return res.status(409).json({ success: false, error: 'The account changed. Refresh the student list before trying again.' });
-
-    // Notify the user about status changes
-    try {
-      if (target.status !== status) await Notification.create({
-        recipient: user._id,
-        title: freezingStudent ? 'Student wallet frozen' : 'Account Status Update',
-        message: freezingStudent ? 'Upload a new student ID in the app so a sub-admin can review and unlock your wallet.'
-          : `Your account status has been updated to ${status.toUpperCase()} by the administrator.`,
-        type: 'system',
-      });
-    } catch (err) {
-      console.error('Failed to create status notification:', err);
+    const restoresFrozen = student && target.status === 'suspended' && target.restoreFrozenWalletOnUnsuspend && status === 'active';
+    const nextStatus = restoresFrozen ? 'frozen' : status;
+    const update = freezesStudent ? freezeStudentWallet : { $set: { status: nextStatus } };
+    if (status === 'suspended') {
+      update.$inc = { sessionVersion: 1 };
+      if (student && target.status === 'frozen') update.$set.restoreFrozenWalletOnUnsuspend = true;
     }
+    if (restoresFrozen) update.$unset = { restoreFrozenWalletOnUnsuspend: 1 };
+    const action = freezesStudent ? 'Wallet frozen' : status === 'suspended' ? 'Account suspended'
+      : target.status === 'suspended' ? 'Account unsuspended' : 'Account status changed';
 
-    res.status(200).json({
-      success: true,
-      message: `Account status set to ${status.toUpperCase()}.`,
-      user,
+    const user = await mongoose.connection.transaction(async session => {
+      const account = await User.findOneAndUpdate(
+        { ...match, status: target.status }, update, { new: true, session }
+      ).select('name email role status');
+      if (!account) throw paymentError(409, 'The account changed. Refresh the directory before trying again.');
+      await recordAccountEvent({ account: account.id, actor: req.user.id, action, from: target.status, to: nextStatus }, session);
+      await Notification.create([freezesStudent ? freezeNotification(account.id) : {
+        recipient: account.id, title: action, type: 'system',
+        message: restoresFrozen ? 'Your account is accessible again. Your wallet is still frozen until a sub-admin approves your new ID.'
+          : `Your account status was changed to ${nextStatus}.`,
+      }], { session });
+      return account;
     });
+    res.json({ success: true, user });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ success: false, error: 'Failed to modify account status' });
+    next(err);
   }
 });
 
@@ -220,7 +273,7 @@ router.post('/subadmins', authorize('admin'), async (req, res) => {
 // @route   POST /api/admin/kyc-approve
 router.post('/kyc-approve', async (req, res, next) => {
   try {
-    const { vendorId, action, rejectionReason, document } = req.body;
+    const { vendorId, action, rejectionReason, document, spentBalance } = req.body;
     if (!validId(vendorId) || !['approve', 'reject'].includes(action)) {
       throw paymentError(400, 'Choose a valid identity submission and review decision.');
     }
@@ -228,6 +281,7 @@ router.post('/kyc-approve', async (req, res, next) => {
     const role = req.user.role === 'subadmin' ? 'student' : { $in: ['student', 'vendor'] };
     const target = await User.findOne({ _id: vendorId, role }).select('name role status kycDocument walletReviewDocument');
     if (!target) throw paymentError(404, 'Identity submission not found.');
+    if (target.status === 'suspended') throw paymentError(409, 'Restore this account before reviewing its identity document.');
     const walletReview = target.role === 'student' && target.status === 'frozen';
     if (walletReview && req.user.role !== 'subadmin') throw paymentError(403, 'A sub-admin must review a frozen student wallet.');
     if (walletReview && (!document || document !== target.kycDocument || document !== target.walletReviewDocument)) {
@@ -238,22 +292,39 @@ router.post('/kyc-approve', async (req, res, next) => {
       ? (typeof rejectionReason === 'string' && rejectionReason.trim().slice(0, 300)) ||
         'Please upload a clearer image of your identity document.'
       : '';
-    const reviewed = await User.findOneAndUpdate({
-      _id: target.id, role, status: target.status, kycStatus: 'pending',
-      ...(walletReview ? { walletReviewDocument: document } : {}),
-      kycDocument: typeof document === 'string' && document ? document : { $exists: true, $nin: ['', null] },
-    }, {
-      $set: {
-        kycStatus: action === 'approve' ? 'approved' : 'rejected',
-        kycVerifiedBy: req.user.id,
-        kycReviewedAt: new Date(),
-        kycRejectionReason: reason,
-        ...(walletReview && action === 'approve' ? { status: 'active' } : {}),
-      },
-      ...(walletReview ? { $unset: { walletReviewDocument: 1 } } : {}),
-    }, { new: true }).select('name role status kycStatus kycReviewedAt kycRejectionReason');
+    const unlocking = walletReview && action === 'approve';
+    const entered = typeof spentBalance === 'string' || typeof spentBalance === 'number' ? String(spentBalance).trim() : '';
+    const enteredPaise = /^0+(?:\.0{1,2})?$/.test(entered) ? 0 : toPaise(entered);
+    if (unlocking && enteredPaise === null) throw paymentError(400, 'Enter the confirmed spent balance in rupees, including 0 if nothing was spent.');
 
-    if (!reviewed) throw paymentError(409, 'This submission changed or was already reviewed. Refresh the queue.');
+    const reviewed = await mongoose.connection.transaction(async session => {
+      if (unlocking && await getStudentFeeTotal(target._id, session) !== enteredPaise) {
+        throw paymentError(409, 'The entered spend differs from the canteen ledger. Check the recorded amount and try again.');
+      }
+
+      const account = await User.findOneAndUpdate({
+        _id: target.id, role, status: target.status, kycStatus: 'pending',
+        ...(walletReview ? { walletReviewDocument: document } : {}),
+        kycDocument: typeof document === 'string' && document ? document : { $exists: true, $nin: ['', null] },
+      }, {
+        $set: {
+          kycStatus: action === 'approve' ? 'approved' : 'rejected',
+          kycVerifiedBy: req.user.id,
+          kycReviewedAt: new Date(),
+          kycRejectionReason: reason,
+          ...(unlocking ? { status: 'active' } : {}),
+        },
+        ...(walletReview ? { $unset: { walletReviewDocument: 1 } } : {}),
+      }, { new: true, session }).select('name role status kycStatus kycReviewedAt kycRejectionReason');
+
+      if (!account) throw paymentError(409, 'This submission changed or was already reviewed. Refresh the queue.');
+      await recordAccountEvent({
+        account: account.id, actor: req.user.id,
+        action: unlocking ? 'Wallet unlocked after ID and spend review' : action === 'approve' ? 'Identity approved' : 'New identity document requested',
+        ...(unlocking ? { from: 'frozen', to: 'active', amountPaise: enteredPaise } : { from: 'pending', to: account.kycStatus }),
+      }, session);
+      return account;
+    });
 
     await Notification.create({
       recipient: reviewed.id,
@@ -515,6 +586,11 @@ router.post('/redeem-approve', async (req, res, next) => {
         );
         if (!ledger.matchedCount) throw paymentError(409, 'Could not return this payout to the vendor wallet.');
       }
+      await recordAccountEvent({
+        account: updated.sender, actor: req.user.id,
+        action: { approve: 'Payout approved', reject: 'Payout declined', settle: 'Payout settled' }[action],
+        amountPaise: Math.round(updated.amount * 100), reference: updated.transaction_id,
+      }, session);
       return updated;
     });
 

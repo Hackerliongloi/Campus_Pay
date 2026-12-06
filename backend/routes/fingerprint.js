@@ -1,4 +1,6 @@
 const express = require('express');
+const mongoose = require('mongoose');
+const { recordAccountEvent } = require('../utils/accountAudit');
 const { createHash, createPublicKey, randomBytes, verify } = require('crypto');
 const FingerprintKey = require('../models/FingerprintKey');
 const User = require('../models/User');
@@ -41,9 +43,12 @@ module.exports = function fingerprintRouter(generateToken, formatUserResponse) {
       }
       const der = key.export({ type: 'spki', format: 'der' });
       const keyId = createHash('sha256').update(der).digest('hex');
-      await FingerprintKey.updateOne({ _id: keyId, user: req.user.id },
+      await mongoose.connection.transaction(async session => {
+        await FingerprintKey.updateOne({ _id: keyId, user: req.user.id },
         { $set: { publicKey: der.toString('base64'), sessionVersion: req.user.sessionVersion },
-          $unset: { challenge: 1, challengeExpiresAt: 1 } }, { upsert: true });
+          $unset: { challenge: 1, challengeExpiresAt: 1 } }, { upsert: true, session });
+        await recordAccountEvent({ account: req.user.id, actor: req.user.id, action: 'Fingerprint sign-in enrolled' }, session);
+      });
       res.status(201).json({ success: true, keyId });
     } catch (err) {
       if (err.code === 11000) return res.status(409).json(badProof);
@@ -53,7 +58,10 @@ module.exports = function fingerprintRouter(generateToken, formatUserResponse) {
 
   router.delete('/:keyId', protect, async (req, res, next) => {
     try {
-      await FingerprintKey.deleteOne({ _id: req.params.keyId, user: req.user.id });
+      await mongoose.connection.transaction(async session => {
+        const result = await FingerprintKey.deleteOne({ _id: req.params.keyId, user: req.user.id }, { session });
+        if (result.deletedCount) await recordAccountEvent({ account: req.user.id, actor: req.user.id, action: 'Fingerprint sign-in removed' }, session);
+      });
       res.json({ success: true });
     } catch (err) {
       next(err);

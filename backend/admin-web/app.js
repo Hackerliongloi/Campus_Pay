@@ -6,6 +6,8 @@ const routes = {
   treasury: ['Treasury', 'View institute funds and record additions to the campus balance.', '/institute-funds/history'],
   payouts: ['Vendor payouts', 'Review requests and record completed bank transfers.', '/redeem-requests'],
   directory: ['Directory', 'Find student and vendor accounts and view their status.', '/users'],
+  'inspect-students': ['Inspect students', 'View wallet activity, spending, and access history for student accounts.', '/users?role=student&view=directory'],
+  'inspect-vendors': ['Inspect vendors', 'View payments, payouts, and access history for vendor accounts.', '/users?role=vendor&view=directory'],
   reviews: ['ID reviews', 'Review submitted identity documents from students and vendors.', '/users'],
   support: ['Support', 'Resolve support tickets escalated by sub-admins.', '/complaints'],
   team: ['Sub-admins', 'Manage student services staff and their access.', '/users?role=subadmin'],
@@ -223,8 +225,8 @@ function render() {
       const a = data.analytics;
       root.innerHTML = `<div class="grid">
         ${gridCard('Institute balance', rupees(a.instituteBalance))}
-        ${gridCard('Students', number.format(a.users.students), 'directory')}
-        ${isAdmin() ? gridCard('Vendor accounts', number.format(a.users.vendors), 'directory') : gridCard('IDs awaiting review', number.format(a.pendingTasks.kyc), 'reviews')}
+        ${gridCard('Students', number.format(a.users.students), isAdmin() ? 'inspect-students' : 'directory')}
+        ${isAdmin() ? gridCard('Vendor accounts', number.format(a.users.vendors), 'inspect-vendors') : gridCard('IDs awaiting review', number.format(a.pendingTasks.kyc), 'reviews')}
         ${gridCard('Open tickets', number.format(a.pendingTasks.complaints), 'support')}
       </div>
       ${table('Recent transactions', ['Transaction', 'Parties', 'Amount', 'Status', 'Date'], a.recentTransactions, item => `<tr>
@@ -263,8 +265,21 @@ function render() {
         'No matching accounts.', { paged: isAdmin(), serverPaged: !isAdmin(), hasMore: data.hasMore });
       break;
     }
+    case 'inspect-students':
+    case 'inspect-vendors': {
+      const students = page === 'inspect-students';
+      const rows = data.users.filter(row => (!filter || row.status === filter) && match(query, row.name, row.email));
+      root.innerHTML = toolbar('Search by name or email', [['', 'All statuses'], ['active', 'Active'], ['suspended', 'Suspended'], ['frozen', 'Frozen']]) +
+        table(students ? 'Student accounts' : 'Vendor accounts', ['Name', 'Access', 'Identity', 'Action'], rows, row => `<tr>
+          <td>${person(row)}</td><td>${badge(row.status)}</td><td>${badge(row.kycStatus)}</td>
+          <td>${button('Inspect', 'inspect', row._id, 'link-button')}</td></tr>`, 'No matching accounts.', {
+          paged: true, action: students ? button('Freeze all accounts', 'freeze-all') : '',
+        });
+      break;
+    }
     case 'reviews': {
       const rows = data.users.filter(row => ['student', 'vendor'].includes(row.role) && row.kycStatus === 'pending'
+        && row.status !== 'suspended'
         && row.kycDocument && (!isAdmin() || row.status !== 'frozen' || row.role !== 'student') && (!filter || row.role === filter) && (!isAdmin() || match(query, row.name, row.email)))
         .sort((first, second) => new Date(first.kycSubmittedAt || first.createdAt) - new Date(second.kycSubmittedAt || second.createdAt));
       root.innerHTML = toolbar('Search identity submissions', isAdmin() ? [['', 'All submissions'], ['student', 'Students'], ['vendor', 'Vendors']] : []) +
@@ -401,35 +416,110 @@ function showAccount(row) {
   }
 }
 
+function showFreezeAll() {
+  const active = data.users.filter(row => row.status === 'active').length;
+  showDialog('Freeze all student wallets',
+    `<p>${h(number.format(active))} active student accounts currently appear eligible. Their payments and refunds will pause, with balances and history still visible.</p>
+    <p>Vendors, staff, and suspended accounts are excluded. Each frozen wallet must be reviewed by a sub-admin before it can be unlocked.</p>` +
+    form('', 'Freeze all student wallets'), () => mutate(
+      () => api('/users/freeze-all', { method: 'POST', body: { confirm: true } }),
+      result => result.message
+    ));
+}
+
+async function showInspection(row) {
+  showDialog('Account inspection', '<p role="status" id="inspection-loading">Loading account activity…</p>');
+  const loading = dialog.querySelector('#inspection-loading');
+  try {
+    const { account, activity, totalPaise, limitPaise } = await api(`/users/${row._id}/inspection`);
+    if (!dialog.open || !loading.isConnected) return;
+    const suspended = account.status === 'suspended';
+    const statusAction = suspended ? 'Unsuspend account' : 'Suspend account';
+    const accountSummary = details(detail('Name', account.name), detail('Email', account.email),
+      detail('Access', label(account.status)), detail('Identity', label(account.kycStatus)),
+      ...(account.role === 'student' ? [
+        detail('Recorded canteen spend', rupees(totalPaise / 100)),
+        detail('Remaining spend', rupees(Math.max(0, limitPaise - totalPaise) / 100)),
+      ] : [detail('Wallet balance', rupees(account.walletBalance))]));
+    const rows = activity.map(item => `<tr>
+      <td><strong>${h(item.action)}</strong>${item.reference ? `<small>${h(item.reference)}</small>` : ''}</td>
+      <td>${h(item.actor?.name || '—')}</td>
+      <td>${item.from ? `${h(label(item.from))} → ` : ''}${item.to ? h(label(item.to)) : ''}
+        ${typeof item.amountPaise === 'number' ? h(rupees(item.amountPaise / 100)) : item.to ? '' : '—'}</td>
+      <td>${formatDate(item.at)}</td></tr>`).join('');
+    showDialog(account.role === 'student' ? 'Student inspection' : 'Vendor inspection',
+      accountSummary + `<div class="actions"><button type="button" class="secondary" id="inspection-status">${statusAction}</button></div>
+      <section><h3>Recent account activity</h3>${rows ? `<div class="table-scroll" tabindex="0" aria-label="Recent account activity">
+      <table><thead><tr><th scope="col">Event</th><th scope="col">Actor</th><th scope="col">Change or amount</th><th scope="col">Date</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>` : '<p class="muted">No account activity was recorded.</p>'}</section>`);
+    dialog.querySelector('#inspection-status').addEventListener('click', () => {
+      const explanation = suspended
+        ? account.restoreFrozenWalletOnUnsuspend ? 'Signing in will be available again. The student wallet stays frozen until a sub-admin completes its review.'
+          : 'This account will be able to sign in again.'
+        : 'This account will lose access and its current sessions will expire.';
+      showDialog(statusAction, `<p>${h(account.name)}. ${h(explanation)}</p>` + form('', statusAction), () => mutate(
+        () => api('/users/status', { method: 'POST', body: {
+          userId: account._id, status: suspended ? 'active' : 'suspended', expectedStatus: account.status,
+        } }),
+        result => result.user.status === 'suspended' ? 'Account suspended.'
+          : result.user.status === 'frozen' ? 'Account unsuspended. Its wallet is still frozen.' : 'Account unsuspended.'
+      ));
+    });
+  } catch (error) {
+    if (loading.isConnected) loading.textContent = error.message;
+  }
+}
+
 function showReview(row) {
   const walletReview = !isAdmin() && row.role === 'student' && row.status === 'frozen';
   showDialog(walletReview ? 'Review ID to unlock wallet' : 'Review identity document', details(detail('Applicant', row.name), detail('Role', label(row.role)),
     detail('Submitted', formatDate(row.kycSubmittedAt || row.createdAt))) +
     attachment(row.kycDocument, 'Submitted identity document', true) +
     `<p id="file-status" role="status">Open or preview the document before approving.</p>
-    <form id="edit" class="stack">${textBox('Reason for requesting a new ID', 'reason', 300, false)}
+    <form id="edit" class="stack">${walletReview ? `<p id="recorded-spend" role="status">Loading recorded canteen spend…</p>
+      ${field('Confirmed spent balance (₹)', 'spentBalance', { extra: 'inputmode="decimal" maxlength="15" placeholder="Enter the recorded amount"' })}` : ''}
+      ${textBox('Reason for requesting a new ID', 'reason', 300, false)}
       <div class="actions"><button id="approve-id" name="decision" value="approve" type="submit" disabled>${walletReview ? 'Approve ID and unlock wallet' : 'Approve ID'}</button>
       <button class="secondary" name="decision" value="reject" type="submit">Request new ID</button></div>
     </form>`, (values, submit) => {
     const action = submit.value;
+    if (walletReview && action === 'approve' && !/^\d+(?:\.\d{1,2})?$/.test(values.spentBalance.trim())) {
+      dialog.querySelector('#dialog-error').textContent = 'Enter the spent balance shown above, including 0 where applicable.';
+      return;
+    }
     if (action === 'reject' && !values.reason.trim()) {
       dialog.querySelector('#dialog-error').textContent = 'Enter a reason so the applicant knows what to correct.';
       return;
     }
     mutate(() => api('/kyc-approve', { method: 'POST', body: {
       vendorId: row._id, document: row.kycDocument, action, rejectionReason: values.reason.trim(),
+      ...(walletReview && action === 'approve' ? { spentBalance: values.spentBalance.trim() } : {}),
     } }), action === 'approve' ? walletReview ? 'Identity approved and wallet unlocked.' : 'Identity approved.'
       : 'A new identity document was requested.');
   });
+  const approve = dialog.querySelector('#approve-id');
+  const fileStatus = dialog.querySelector('#file-status');
+  const recordedSpend = dialog.querySelector('#recorded-spend');
+  let documentReady = false;
+  let spendReady = !walletReview;
   const ready = () => {
-    dialog.querySelector('#approve-id').disabled = false;
-    dialog.querySelector('#file-status').textContent = 'Document opened. Check that the details match.';
+    documentReady = true;
+    approve.disabled = !spendReady;
+    fileStatus.textContent = 'Document opened. Check that the details match.';
   };
+  if (walletReview) {
+    api(`/users/${row._id}/fees`).then(result => {
+      if (!recordedSpend.isConnected) return;
+      recordedSpend.textContent = `Recorded canteen spend: ${rupees(result.totalPaise / 100)}. Enter this amount after checking it.`;
+      spendReady = true;
+      approve.disabled = !documentReady;
+    }).catch(error => { if (recordedSpend.isConnected) recordedSpend.textContent = error.message; });
+  }
   const image = dialog.querySelector('[data-review-image]');
   if (image) {
     if (image.complete && image.naturalWidth) ready();
     else image.addEventListener('load', ready, { once: true });
-    image.addEventListener('error', () => { dialog.querySelector('#file-status').textContent = 'The document could not be loaded.'; }, { once: true });
+    image.addEventListener('error', () => { fileStatus.textContent = 'The document could not be loaded.'; }, { once: true });
   }
   dialog.querySelector('[data-review-file]')?.addEventListener('click', ready, { once: true });
 }
@@ -572,6 +662,8 @@ app.addEventListener('click', async event => {
     }
   }
   if (action === 'person' && row) showAccount(row);
+  if (action === 'inspect' && row && isAdmin()) showInspection(row);
+  if (action === 'freeze-all' && isAdmin() && page === 'inspect-students') showFreezeAll();
   if (action === 'review' && row) showReview(row);
   if (action === 'payout' && row && isAdmin()) showPayout(row);
   if (action === 'ticket' && row) showTicket(row);
