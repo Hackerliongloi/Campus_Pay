@@ -99,6 +99,8 @@ dd { margin: .2rem 0 0; font-weight: 650; overflow-wrap: anywhere; }
 .message { border-radius: 8px; padding: .7rem; background: var(--mint); color: var(--green); }
 .message.error { background: #fff0ef; color: var(--error); }
 .message:empty { display: none; }
+#page-progress:not([hidden]) { margin: 0 0 .75rem; font-size: .9rem; }
+.table-card[inert] { opacity: .65; }
 .login { min-height: 100dvh; display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); }
 .login-brand { background: var(--nav); color: white; display: flex; flex-direction: column; justify-content: center; align-items: flex-start; padding: clamp(1.5rem, 8vw, 7rem); gap: 1.1rem; }
 .login-brand .brand { padding: 0; font-size: 1.15rem; }
@@ -111,6 +113,16 @@ dd { margin: .2rem 0 0; font-weight: 650; overflow-wrap: anywhere; }
 }
 dialog { width: min(calc(100% - 1.2rem), 39rem); max-height: min(90dvh, 50rem); color: var(--ink); padding: 0; border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 14px 55px #12223c33; }
 dialog[open] { display: flex; flex-direction: column; }
+dialog[data-mode="inspection"] { width: min(calc(100% - 1.2rem), 58rem); }
+dialog[data-mode="completion"] { width: min(calc(100% - 1.2rem), 25rem); text-align: center; }
+dialog[data-mode="completion"] .dialog-header { justify-content: center; border: 0; padding-top: 1.3rem; }
+dialog[data-mode="completion"] #close-dialog { display: none; }
+.completion-copy { display: grid; justify-items: center; gap: 1rem; padding: .15rem .5rem .55rem; }
+.completion-icon {
+  display: grid; place-items: center; width: 52px; height: 52px; border-radius: 50%;
+  background: var(--mint); color: var(--green); font-size: 1.65rem; font-weight: 750;
+}
+.completion-copy button { min-width: 7rem; }
 dialog::backdrop { background: #0d1c38a6; }
 .dialog-header { display: flex; gap: .9rem; padding: .7rem 1rem; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--line); }
 #dialog-body { overflow: auto; padding: 1rem; }
@@ -129,6 +141,5 @@ dialog::backdrop { background: #0d1c38a6; }
   .login-form { align-items: start; }
 }
 
-.page-head .file-link { justify-self: start; }
 .review-check { display: flex; align-items: center; gap: .55rem; }
 .review-check input { min-height: 0; width: auto; margin: 0; }

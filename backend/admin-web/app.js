@@ -1,20 +1,25 @@
 const app = document.querySelector('#app');
 const dialog = document.querySelector('#dialog');
 const dialogBody = document.querySelector('#dialog-body');
+const inspections = {
+  'inspect-students': { role: 'student', title: 'Student accounts' },
+  'inspect-vendors': { role: 'vendor', title: 'Vendor accounts' },
+  'inspect-subadmins': { role: 'subadmin', title: 'Sub-admin accounts' },
+};
 const routes = {
-  overview: ['Overview', 'Monitor account activity and open work across Campus Pay.', '/analytics'],
+  overview: ['Overview', 'Monitor account activity and open work across Campus Pay.', '/analytics?view=summary'],
   treasury: ['Treasury', 'View institute funds and record additions to the campus balance.', '/institute-funds/history'],
   payouts: ['Vendor payouts', 'Review requests and record completed bank transfers.', '/redeem-requests'],
   directory: ['Directory', 'Find student and vendor accounts and view their status.', '/users'],
-  'inspect-students': ['Inspect students', 'View wallet activity, spending, and access history for student accounts.', '/users?role=student&view=directory'],
-  'inspect-vendors': ['Inspect vendors', 'View payments, payouts, and access history for vendor accounts.', '/users?role=vendor&view=directory'],
+  'inspect-students': ['Inspect students', 'View wallet activity, spending, and access history for student accounts.', '/users'],
+  'inspect-vendors': ['Inspect vendors', 'View payments, payouts, and access history for vendor accounts.', '/users'],
   reviews: ['ID reviews', 'Review submitted identity documents from students and vendors.', '/users'],
   support: ['Support', 'Resolve support tickets escalated by sub-admins.', '/complaints'],
-  team: ['Sub-admins', 'Manage student services staff and their access.', '/users?role=subadmin'],
+  'inspect-subadmins': ['Inspect sub-admins', 'Manage staff access and review identity and support work.', '/users'],
   notices: ['Notifications', 'Review notifications sent through Campus Pay.', '/notifications'],
 };
 const subadminRoutes = {
-  overview: ['Overview', 'Review student IDs, answer support tickets, and check canteen fee charges.', '/analytics'],
+  overview: ['Overview', 'Review student IDs, answer support tickets, and check canteen fee charges.', '/analytics?view=summary'],
   treasury: ['Treasury', 'View the institute balance and funding history.', '/institute-funds/history'],
   directory: ['Students', 'Find student accounts and review their status and canteen fee charges.', '/users'],
   reviews: ['ID reviews', 'Review submitted student IDs.', '/users'],
@@ -24,7 +29,7 @@ const subadminRoutes = {
 };
 const isAdmin = () => user?.role === 'admin';
 const accessibleRoutes = () => isAdmin() ? routes : subadminRoutes;
-const usesServerPaging = () => !isAdmin() && ['directory', 'reviews', 'frozen'].includes(page);
+const usesServerPaging = () => Object.hasOwn(inspections, page) || ['directory', 'reviews', 'frozen', 'support'].includes(page);
 const labels = {
   add_institute_funds: 'Treasury addition', redeem: 'Bank payout', pay: 'Payment', refund: 'Refund',
   fee_payment: 'Institute fee payment',
@@ -61,13 +66,13 @@ let query = '';
 let filter = '';
 let listPage = 1;
 let loadVersion = 0;
-let notice = '';
+let listRequest;
 let dialogBusy = false;
 let dialogAction;
 
-async function request(path, { method = 'GET', body } = {}) {
+async function request(path, { method = 'GET', body, signal } = {}) {
   const response = await fetch('/admin/' + path, {
-    method, headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+    method, signal, headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body), cache: 'no-store',
   });
   const result = await response.json();
@@ -83,6 +88,8 @@ const api = (route, options) => request('api' + route, options);
 
 function login(message = '') {
   loadVersion++;
+  listRequest?.abort();
+  data = null;
   user = null;
   page = null;
   dialogBusy = false;
@@ -133,7 +140,7 @@ function enter(account) {
     </aside>
     <main class="workspace" id="workspace" tabindex="-1"></main>
   </div>`;
-  load(true);
+  load();
 }
 
 async function checkSession() {
@@ -145,53 +152,94 @@ async function checkSession() {
   }
 }
 
-async function load(navigate = false) {
+async function load() {
   if (!user) return;
   const route = location.hash.slice(1);
   const allowed = accessibleRoutes();
-  const report = isAdmin() && /^(inspect-students|inspect-vendors)\/([a-f0-9]{24})$/.exec(route);
-  const next = report ? report[1] : Object.hasOwn(allowed, route) ? route : 'overview';
-  if (!report && next !== route && Object.hasOwn(routes, route.split('/')[0])) history.replaceState(null, '', '#overview');
-  if (page !== next || navigate) {
+  const savedReport = isAdmin() && /^(inspect-students|inspect-vendors|inspect-subadmins)\/([a-f0-9]{24})$/.exec(route);
+  const requested = savedReport ? savedReport[1] : route === 'team' && isAdmin() ? 'inspect-subadmins' : route;
+  const next = Object.hasOwn(allowed, requested) ? requested : 'overview';
+  if (next !== route && route && (savedReport || route === 'team' || Object.hasOwn(routes, requested))) {
+    history.replaceState(null, '', '#' + next);
+  }
+
+  if (page !== next) {
     page = next;
+    data = null;
     query = '';
     filter = page === 'support' ? 'unresolved' : '';
     listPage = 1;
     if (dialog.open && !dialogBusy) dialog.close();
+    app.querySelectorAll('[data-route]').forEach(link => {
+      if (link.dataset.route === page) link.setAttribute('aria-current', 'page');
+      else link.removeAttribute('aria-current');
+    });
+    const [title, description] = allowed[page];
+    document.title = `${title} | Campus Pay Staff`;
+    app.querySelector('#workspace').innerHTML = `<header class="page-head"><div><h1>${title}</h1><p class="muted">${description}</p></div>${button('Refresh', 'refresh')}</header>
+      <p id="notice" class="message" role="status"></p>
+      <p id="page-progress" class="muted" role="status" hidden></p>
+      <div id="content" class="stack"></div>`;
   }
+
+  listRequest?.abort();
+  const controller = new AbortController();
+  listRequest = controller;
   const version = ++loadVersion;
-  app.querySelectorAll('[data-route]').forEach(link => {
-    if (link.dataset.route === page) link.setAttribute('aria-current', 'page');
-    else link.removeAttribute('aria-current');
-  });
-  const students = page === 'inspect-students';
-  const [title, description, endpoint] = report
-    ? [students ? 'Student inspection' : 'Vendor inspection', '']
-    : allowed[page];
-  const back = report ? `<a class="file-link secondary" href="#${page}">← Back to ${students ? 'students' : 'vendors'}</a>` : '';
-  document.title = `${title} | Campus Pay Staff`;
-  const content = app.querySelector('#workspace');
-  content.innerHTML = `<header class="page-head"><div class="stack">${back}<h1>${title}</h1>${description ? `<p class="muted">${description}</p>` : ''}</div>${button('Refresh', 'refresh')}</header>
-    <p id="notice" class="message" role="status">${h(notice)}</p>
-    <div id="content" class="stack" aria-busy="true"><p class="card" role="status">Loading…</p></div>`;
-  notice = '';
+  const root = document.querySelector('#content');
+  const progress = document.querySelector('#page-progress');
+  const alert = document.querySelector('#notice');
+  const existingTable = root.querySelector('.table-card');
+  if (existingTable) existingTable.inert = true;
+  root.setAttribute('aria-busy', 'true');
+  progress.hidden = false;
+  progress.textContent = data ? 'Updating…' : 'Loading…';
+  alert.textContent = '';
+  alert.classList.remove('error');
+
   try {
-    if (report) return await renderInspection(report[2], students ? 'student' : 'vendor', version);
-    const params = new URLSearchParams();
+    let endpoint = allowed[page][2];
     if (usesServerPaging()) {
-      params.set('view', page);
-      params.set('page', listPage);
+      const inspection = inspections[page];
+      const params = new URLSearchParams({
+        view: inspection ? 'directory' : page === 'support' ? 'queue' : page,
+        page: listPage,
+      });
       if (query) params.set('search', query);
+      if (inspection) {
+        params.set('role', inspection.role);
+        if (filter) params.set('status', filter);
+      } else if (page === 'support') {
+        params.set('status', filter);
+      } else if (filter && (page === 'directory' || page === 'reviews')) {
+        params.set('role', filter);
+      }
+      endpoint += '?' + params;
     }
-    const result = endpoint === '/inbox' ? await request('inbox') : await api(endpoint + (params.size ? '?' + params : ''));
+    const options = { signal: controller.signal };
+    const result = endpoint === '/inbox' ? await request('inbox', options) : await api(endpoint, options);
     if (version !== loadVersion) return;
     data = result;
+    if (data.page > 1 && !(data.users || data.complaints).length) {
+      listPage = 1;
+      return load();
+    }
+    const searchFocused = document.activeElement?.matches('#search input[type="search"]');
     render();
+    if (searchFocused && !dialog.open) root.querySelector('#search input[type="search"]')?.focus();
+    if (savedReport && !dialog.open) showInspection(savedReport[2], inspections[next].role);
   } catch (err) {
-    if (version !== loadVersion) return;
-    const target = document.querySelector('#content');
-    target.setAttribute('aria-busy', 'false');
-    target.innerHTML = `<div class="card stack"><p class="message error" role="alert">${h(err.message)}</p>${button('Try again', 'refresh')}</div>`;
+    if (version !== loadVersion || controller.signal.aborted) return;
+    alert.classList.add('error');
+    alert.textContent = err.message;
+    if (!data) root.innerHTML = `<div class="card">${button('Try again', 'refresh')}</div>`;
+    else if (existingTable) existingTable.inert = false;
+  } finally {
+    if (version === loadVersion) {
+      root.setAttribute('aria-busy', 'false');
+      progress.hidden = true;
+      progress.textContent = '';
+    }
   }
 }
 
@@ -265,25 +313,26 @@ function render() {
       break;
     }
     case 'directory': {
-      const rows = data.users.filter(row => ['student', 'vendor'].includes(row.role) && (!filter || row.role === filter)
-        && (!isAdmin() || match(query, row.name, row.email)));
       root.innerHTML = toolbar('Search by name or email', isAdmin() ? [['', 'Students and vendors'], ['student', 'Students'], ['vendor', 'Vendors']] : []) +
-        table('Accounts', ['Name', 'Role', 'Access', 'Identity', 'Action'], rows, row => `<tr>
+        table('Accounts', ['Name', 'Role', 'Access', 'Identity', 'Action'], data.users, row => `<tr>
           <td>${person(row)}</td><td>${h(label(row.role))}</td><td>${badge(row.status)}</td><td>${badge(row.kycStatus)}</td>
           <td>${button('View account', 'person', row._id, 'link-button')}</td></tr>`,
-        'No matching accounts.', { paged: isAdmin(), serverPaged: !isAdmin(), hasMore: data.hasMore });
+        'No matching accounts.', { serverPaged: true, hasMore: data.hasMore });
       break;
     }
     case 'inspect-students':
-    case 'inspect-vendors': {
-      const students = page === 'inspect-students';
-      const rows = data.users.filter(row => (!filter || row.status === filter) && match(query, row.name, row.email));
-      root.innerHTML = toolbar('Search by name or email', [['', 'All statuses'], ['active', 'Active'], ['suspended', 'Suspended'], ['frozen', 'Frozen']]) +
-        table(students ? 'Student accounts' : 'Vendor accounts', ['Name', 'Access', 'Identity', 'Action'], rows, row => `<tr>
-          <td>${person(row)}</td><td>${badge(row.status)}</td><td>${badge(row.kycStatus)}</td>
-          <td><a class="file-link link-button" href="#${page}/${h(row._id)}" target="_blank" rel="noopener" aria-label="Inspect ${h(row.name)} (opens in a new tab)">Inspect</a></td></tr>`, 'No matching accounts.', {
-          paged: true, action: students ? button('Freeze all accounts', 'freeze-all') : '',
-        });
+    case 'inspect-vendors':
+    case 'inspect-subadmins': {
+      const { role, title } = inspections[page];
+      const staff = role === 'subadmin';
+      const statuses = [['', 'All statuses'], ['active', 'Active'], ['suspended', 'Suspended'], ...(!staff ? [['frozen', 'Frozen']] : [])];
+      const action = staff ? button('Add sub-admin', 'add-staff', '', 'primary')
+        : role === 'student' ? button('Freeze all accounts', 'freeze-all') : '';
+      root.innerHTML = toolbar('Search by name or email', statuses) +
+        table(title, ['Name', 'Access', staff ? 'Created' : 'Identity', 'Action'], data.users, row => `<tr>
+          <td>${person(row)}</td><td>${badge(row.status)}</td><td>${staff ? formatDate(row.createdAt) : badge(row.kycStatus)}</td>
+          <td>${button('Inspect', 'inspect', row._id, 'link-button')}</td></tr>`, 'No matching accounts.',
+        { serverPaged: true, hasMore: data.hasMore, action });
       break;
     }
     case 'frozen': {
@@ -295,40 +344,21 @@ function render() {
       break;
     }
     case 'reviews': {
-      const rows = data.users.filter(row => ['student', 'vendor'].includes(row.role) && row.kycStatus === 'pending'
-        && row.status !== 'suspended'
-        && row.kycDocument && (row.status !== 'frozen' || row.role !== 'student') && (!filter || row.role === filter) && (!isAdmin() || match(query, row.name, row.email)))
-        .sort((first, second) => new Date(first.kycSubmittedAt || first.createdAt) - new Date(second.kycSubmittedAt || second.createdAt));
       root.innerHTML = toolbar('Search identity submissions', isAdmin() ? [['', 'All submissions'], ['student', 'Students'], ['vendor', 'Vendors']] : []) +
-        table('Pending submissions', ['Applicant', 'Review', 'Submitted', 'Action'], rows, row => `<tr>
+        table('Pending submissions', ['Applicant', 'Review', 'Submitted', 'Action'], data.users, row => `<tr>
           <td>${person(row)}</td><td>${h(label(row.role))}</td><td>${formatDate(row.kycSubmittedAt || row.createdAt)}</td>
           <td>${button('Review document', 'review', row._id, 'link-button')}</td></tr>`,
-        'No matching ID submissions.', { paged: isAdmin(), serverPaged: !isAdmin(), hasMore: data.hasMore });
+        'No matching ID submissions.', { serverPaged: true, hasMore: data.hasMore });
       break;
     }
     case 'support': {
       const statuses = [['unresolved', 'Needs reply'], ...(!isAdmin() ? [['escalated', 'Awaiting admin']] : []), ['resolved', 'Resolved']];
-      const rows = data.complaints.filter(row => {
-        if (!match(query, row.title, row.description, row.student?.name, row.student?.email)) return false;
-        if (filter === 'resolved') return row.status === 'resolved';
-        if (row.status === 'resolved') return false;
-        if (filter === 'escalated') return Boolean(row.escalatedAt);
-        return isAdmin() || !row.escalatedAt;
-      });
       root.innerHTML = toolbar('Search support tickets', statuses) +
-        table('Support tickets', ['Subject', 'Submitted by', 'Status', 'Date', 'Action'], rows, row => `<tr>
+        table('Support tickets', ['Subject', 'Submitted by', 'Status', 'Date', 'Action'], data.complaints, row => `<tr>
           <td><strong>${h(row.title)}</strong></td><td>${person(row.student)}</td>
           <td>${row.escalatedAt && row.status !== 'resolved' ? `<span class="pill">${h(ticketStatus(row))}</span>` : badge(row.status)}</td>
           <td>${formatDate(row.createdAt)}</td><td>${button('View ticket', 'ticket', row._id, 'link-button')}</td></tr>`,
-        'No matching tickets.', { paged: true });
-      break;
-    }
-    case 'team': {
-      const rows = data.users.filter(row => match(query, row.name, row.email));
-      root.innerHTML = toolbar('Search by name or email') + table('Sub-admin accounts', ['Name', 'Access', 'ID reviews', 'Tickets resolved', 'Action'], rows, row => `<tr>
-        <td>${person(row)}</td><td>${badge(row.status)}</td><td>${number.format(row.kycVerifiedCount)}</td>
-        <td>${number.format(row.complaintsSolvedCount)}</td><td>${button('View account', 'person', row._id, 'link-button')}</td></tr>`,
-      'No matching sub-admin accounts.', { paged: true, action: button('Add sub-admin', 'add-staff', '', 'primary') });
+        'No matching tickets.', { serverPaged: true, hasMore: data.hasMore });
       break;
     }
     case 'notices': {
@@ -377,26 +407,43 @@ function attachment(raw, alt, review = false) {
   return `<img class="document" src="${h(url.href)}" alt="${h(alt)}"${review ? ' data-review-image' : ''}>`;
 }
 
-function showDialog(title, content, handler) {
+function showDialog(title, content, handler, { mode = '' } = {}) {
+  dialog.dataset.mode = mode;
   document.querySelector('#dialog-heading').textContent = title;
   dialogBody.innerHTML = `<div class="stack">${message}${content}</div>`;
+  dialogBody.scrollTop = 0;
   dialogAction = handler;
   if (!dialog.open) dialog.showModal();
 }
-async function mutate(operation, success) {
+
+function showCompletion(text) {
+  showDialog('Done', `<div class="completion-copy">
+    <span class="completion-icon" aria-hidden="true">✓</span>
+    <p>${h(text)}</p>
+    <button type="button" id="approve-completion">OK</button>
+  </div>`, null, { mode: 'completion' });
+  const ok = dialog.querySelector('#approve-completion');
+  ok.addEventListener('click', () => dialog.close());
+  ok.focus();
+}
+
+async function mutate(operation, success, control = null) {
   if (dialogBusy) return;
   dialogBusy = true;
-  const issue = dialog.querySelector('#dialog-error');
-  issue.textContent = '';
-  const buttons = [...dialog.querySelectorAll('button:not([disabled])')];
+  const issue = dialog.open ? dialog.querySelector('#dialog-error') : document.querySelector('#notice');
+  if (issue) issue.textContent = '';
+  const buttons = control ? [control] : [...dialog.querySelectorAll('button:not([disabled])')];
   buttons.forEach(element => { element.disabled = true; });
   try {
     const result = await operation();
-    if (dialog.open) dialog.close();
-    notice = typeof success === 'function' ? success(result) : success;
-    await load();
+    if (!user) return;
+    showCompletion(typeof success === 'function' ? success(result) : success);
+    void load();
   } catch (error) {
-    issue.textContent = error.message;
+    if (issue?.isConnected) {
+      issue.classList.add('error');
+      issue.textContent = error.message;
+    }
   } finally {
     dialogBusy = false;
     buttons.forEach(element => { element.disabled = false; });
@@ -434,9 +481,8 @@ function showAccount(row) {
 }
 
 function showFreezeAll() {
-  const active = data.users.filter(row => row.status === 'active').length;
   showDialog('Freeze all student wallets',
-    `<p>${h(number.format(active))} active student accounts currently appear eligible. Their payments and refunds will pause, with balances and history still visible.</p>
+    `<p>All currently active student wallets will be frozen. Payments and refunds will pause, with balances and history still visible.</p>
     <p>Vendors, staff, and suspended accounts are excluded. Each frozen wallet must be reviewed by a sub-admin before it can be unlocked.</p>` +
     form('', 'Freeze all student wallets'), () => mutate(
       () => api('/users/freeze-all', { method: 'POST', body: { confirm: true } }),
@@ -444,20 +490,38 @@ function showFreezeAll() {
     ));
 }
 
-async function renderInspection(id, role, version) {
-  const { account, activity, totalPaise, dailySpentPaise, limitPaise } = await api(`/users/${id}/inspection`);
-  if (version !== loadVersion) return;
-  if (account.role !== role) throw new Error('This account does not match the selected directory.');
-  document.title = `${account.name} | Campus Pay Staff`;
+async function showInspection(id, role) {
+  const title = `${label(role)} inspection`;
+  showDialog(title, '<p id="inspection-loading" role="status">Loading account activity…</p>', null, { mode: 'inspection' });
+  const loading = dialog.querySelector('#inspection-loading');
+  let report;
+  try {
+    report = await api(`/users/${id}/inspection`);
+    if (report.account.role !== role) throw new Error('This account does not match the selected directory.');
+  } catch (error) {
+    if (loading.isConnected && dialog.open) {
+      showDialog(title, `<p class="message error" role="alert">${h(error.message)}</p>
+        <button type="button" class="secondary" id="retry-inspection">Try again</button>`, null, { mode: 'inspection' });
+      dialog.querySelector('#retry-inspection').addEventListener('click', () => showInspection(id, role));
+    }
+    return;
+  }
+  if (!loading.isConnected || !dialog.open) return;
+  const { account, activity, totalPaise, dailySpentPaise, limitPaise, identityReviews, resolvedTickets } = report;
   const suspended = account.status === 'suspended';
   const statusAction = suspended ? 'Unsuspend account' : 'Suspend account';
+  const staff = role === 'subadmin';
   const accountSummary = details(detail('Name', account.name), detail('Email', account.email),
-    detail('Access', label(account.status)), detail('Identity', label(account.kycStatus)),
+    detail('Access', label(account.status)), detail('Created', formatDate(account.createdAt)),
+    ...(!staff ? [detail('Identity', label(account.kycStatus))] : []),
     ...(account.role === 'student' ? [
       detail('Canteen fee balance', rupees(totalPaise / 100)),
       detail('Spent today', rupees(dailySpentPaise / 100)),
       detail('Daily limit', rupees(limitPaise / 100)),
       detail('Remaining today', rupees(Math.max(0, limitPaise - dailySpentPaise) / 100)),
+    ] : staff ? [
+      detail('ID reviews', number.format(identityReviews)),
+      detail('Tickets resolved', number.format(resolvedTickets)),
     ] : [detail('Wallet balance', rupees(account.walletBalance))]));
   const rows = activity.map(item => `<tr>
     <td><strong>${h(item.action)}</strong>${item.reference ? `<small>${h(item.reference)}</small>` : ''}</td>
@@ -465,14 +529,12 @@ async function renderInspection(id, role, version) {
     <td>${item.from ? `${h(label(item.from))} → ` : ''}${item.to ? h(label(item.to)) : ''}
       ${typeof item.amountPaise === 'number' ? h(rupees(item.amountPaise / 100)) : item.to ? '' : '—'}</td>
     <td>${formatDate(item.at)}</td></tr>`).join('');
-  const root = document.querySelector('#content');
-  root.setAttribute('aria-busy', 'false');
-  root.innerHTML = `<section class="card stack"><h2>${h(account.name)}</h2>${accountSummary}
+  showDialog(title, `<section class="stack"><h3>${h(account.name)}</h3>${accountSummary}
     <div class="actions"><button type="button" class="secondary" id="inspection-status">${statusAction}</button></div></section>
-    <section class="card stack"><h2>Recent account activity</h2>${rows ? `<div class="table-scroll" tabindex="0" aria-label="Recent account activity">
+    <section class="stack"><h3>Recent account activity</h3>${rows ? `<div class="table-scroll" tabindex="0" aria-label="Recent account activity">
     <table><thead><tr><th scope="col">Event</th><th scope="col">Actor</th><th scope="col">Change or amount</th><th scope="col">Date</th></tr></thead>
-    <tbody>${rows}</tbody></table></div>` : '<p class="muted">No account activity was recorded.</p>'}</section>`;
-  root.querySelector('#inspection-status').addEventListener('click', () => {
+    <tbody>${rows}</tbody></table></div>` : '<p class="muted">No account activity was recorded.</p>'}</section>`, null, { mode: 'inspection' });
+  dialog.querySelector('#inspection-status').addEventListener('click', () => {
     const explanation = suspended
       ? account.restoreFrozenWalletOnUnsuspend ? 'Signing in will be available again. The student wallet stays frozen until a sub-admin completes its review.'
         : 'This account will be able to sign in again.'
@@ -714,16 +776,11 @@ app.addEventListener('click', async event => {
     else render();
   }
   if (!isAdmin() && (action === 'read-all' || action === 'read-notice')) {
-    control.disabled = true;
-    try {
-      await request(action === 'read-all' ? 'inbox/read' : `inbox/${encodeURIComponent(id)}/read`, { method: 'PUT' });
-      if (page === 'notices') load();
-    } catch (error) {
-      control.disabled = false;
-      const alert = document.querySelector('#notice');
-      if (alert) { alert.classList.add('error'); alert.textContent = error.message; }
-    }
+    const path = action === 'read-all' ? 'inbox/read' : `inbox/${encodeURIComponent(id)}/read`;
+    await mutate(() => request(path, { method: 'PUT' }),
+      action === 'read-all' ? 'All notifications marked as read.' : 'Notification marked as read.', control);
   }
+  if (action === 'inspect' && row && isAdmin() && inspections[page]) showInspection(row._id, inspections[page].role);
   if (action === 'person' && row) showAccount(row);
   if (action === 'review-wallet' && row && page === 'frozen' && !isAdmin()) showFrozenWallet(row);
   if (action === 'freeze-all' && isAdmin() && page === 'inspect-students') showFreezeAll();
@@ -739,7 +796,12 @@ dialog.addEventListener('submit', event => {
   event.preventDefault();
   if (!dialogBusy) dialogAction?.(Object.fromEntries(new FormData(event.target)), event.submitter);
 });
+dialog.addEventListener('close', () => {
+  if (dialog.dataset.mode === 'completion' && !document.activeElement?.closest('#workspace')) {
+    document.querySelector('#workspace')?.focus();
+  }
+});
 dialog.addEventListener('cancel', event => { if (dialogBusy) event.preventDefault(); });
 document.querySelector('#close-dialog').addEventListener('click', () => { if (!dialogBusy) dialog.close(); });
-window.addEventListener('hashchange', () => load(true));
+window.addEventListener('hashchange', load);
 checkSession();

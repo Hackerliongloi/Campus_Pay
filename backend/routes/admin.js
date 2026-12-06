@@ -22,6 +22,18 @@ const hashValue = async (val) => {
   return await bcrypt.hash(val, salt);
 };
 
+const accountRoles = ['student', 'vendor', 'subadmin'];
+const searchPattern = value => typeof value === 'string' && value.trim()
+  ? new RegExp(value.trim().slice(0, 120).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
+  : null;
+
+async function readPage(query, pageParam) {
+  const page = Math.max(1, Math.min(10000, Number.parseInt(pageParam, 10) || 1));
+  const limit = 25;
+  const rows = await query.skip((page - 1) * limit).limit(limit + 1).lean();
+  return { rows: rows.slice(0, limit), page, hasMore: rows.length > limit };
+}
+
 /* ==========================================================================
    USER MANAGEMENT
    ========================================================================== */
@@ -33,38 +45,36 @@ router.get('/users', async (req, res) => {
     const { role, search, status, view } = req.query;
     const isSubadmin = req.user.role === 'subadmin';
     if (view === 'frozen' && !isSubadmin) return res.status(403).json({ success: false, error: 'Only sub-admins can open the wallet review queue.' });
-    const paged = isSubadmin && ['directory', 'reviews', 'frozen'].includes(view);
+    const paged = ['directory', 'reviews', 'frozen'].includes(view);
     const query = {};
     if (isSubadmin) query.role = 'student';
+    else if (paged) query.role = accountRoles.includes(role) ? role : { $in: ['student', 'vendor'] };
     else if (typeof role === 'string') query.role = role;
 
     if (typeof status === 'string') query.status = status;
-    if (typeof search === 'string' && search.trim()) {
-      const literal = search.trim().slice(0, 120).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      query.$or = [{ name: { $regex: literal, $options: 'i' } }, { email: { $regex: literal, $options: 'i' } }];
-    }
+    const pattern = searchPattern(search);
+    if (pattern) query.$or = [{ name: pattern }, { email: pattern }];
 
     if (view === 'frozen') query.status = 'frozen';
-    if (isSubadmin && view === 'reviews') {
+    if (view === 'reviews') {
+      if (role === 'subadmin' && !isSubadmin) query.role = { $in: ['student', 'vendor'] };
       query.kycStatus = 'pending';
-      query.status = 'active';
+      query.status = isSubadmin ? 'active' : { $ne: 'suspended' };
+      if (!isSubadmin) query.$and = [{ $or: [{ role: 'vendor' }, { status: { $ne: 'frozen' } }] }];
       query.kycDocument = { $exists: true, $nin: ['', null] };
     }
 
     const matches = User.find(query);
-    const directoryFields = 'name email role status createdAt kycStatus kycSubmittedAt kycReviewedAt kycRejectionReason';
-    const fields = isSubadmin ? directoryFields : directoryFields + ' updatedAt walletBalance totalEarnings profileImage';
+    const directoryFields = 'name email role status createdAt kycStatus kycSubmittedAt';
+    const fields = paged ? directoryFields : directoryFields + ' kycReviewedAt kycRejectionReason' +
+      (isSubadmin ? '' : ' updatedAt walletBalance totalEarnings profileImage');
     matches.select(view === 'directory' ? fields : fields + ' kycDocument');
     if (paged && view === 'reviews') matches.sort({ kycSubmittedAt: 1, createdAt: 1, _id: 1 });
     else matches.sort({ createdAt: -1, _id: -1 });
 
     if (paged) {
-      const page = Math.max(1, Math.min(10000, Number.parseInt(req.query.page, 10) || 1));
-      const limit = 25;
-      const [total, users] = await Promise.all([
-        User.countDocuments(query), matches.skip((page - 1) * limit).limit(limit).lean(),
-      ]);
-      return res.json({ success: true, count: users.length, users, page, hasMore: page * limit < total });
+      const { rows: users, page, hasMore } = await readPage(matches, req.query.page);
+      return res.json({ success: true, count: users.length, users, page, hasMore });
     }
 
     let users = await matches;
@@ -114,15 +124,19 @@ const freezeNotification = recipient => ({
 router.get('/users/:id/inspection', authorize('admin'), async (req, res, next) => {
   try {
     if (!validId(req.params.id)) throw paymentError(404, 'Account not found.');
-    const account = await User.findOne({ _id: req.params.id, role: { $in: ['student', 'vendor'] } })
+    const account = await User.findOne({ _id: req.params.id, role: { $in: accountRoles } })
       .select('name email role status kycStatus walletBalance createdAt restoreFrozenWalletOnUnsuspend').lean();
     if (!account) throw paymentError(404, 'Account not found.');
     const student = account.role === 'student';
-    const [activity, totalPaise, dailySpentPaise] = await Promise.all([
+    const staff = account.role === 'subadmin';
+    const [activity, totalPaise, dailySpentPaise, identityReviews, resolvedTickets] = await Promise.all([
       inspectActivity(account), student ? getStudentFeeTotal(account._id) : null,
       student ? getStudentDailySpending(account._id, studentSpendingDay()) : null,
+      staff ? User.countDocuments({ kycVerifiedBy: account._id }) : null,
+      staff ? Complaint.countDocuments({ resolvedBy: account._id, status: 'resolved' }) : null,
     ]);
-    res.json({ success: true, account, activity, totalPaise, dailySpentPaise, limitPaise: STUDENT_DAILY_LIMIT_PAISE });
+    res.json({ success: true, account, activity, totalPaise, dailySpentPaise, limitPaise: STUDENT_DAILY_LIMIT_PAISE,
+      ...(staff ? { identityReviews, resolvedTickets } : {}) });
   } catch (err) {
     next(err);
   }
@@ -399,17 +413,32 @@ async function supportQueue(role) {
 // @route   GET /api/admin/complaints
 router.get('/complaints', async (req, res) => {
   try {
-    const { status } = req.query;
+    const { status, view, search } = req.query;
     const query = await supportQueue(req.user.role);
     if (status === 'unresolved') query.status = { $in: ['open', 'in-progress'] };
     else if (['open', 'in-progress', 'resolved'].includes(status)) query.status = status;
-
-    const complaints = await Complaint.find(query).select('+escalationReason +escalatedBy')
+    const paged = view === 'queue';
+    if (paged && req.user.role === 'subadmin' && status === 'unresolved') query.escalatedAt = null;
+    if (paged && status === 'escalated') {
+      query.status = { $in: ['open', 'in-progress'] };
+      query.escalatedAt = { $ne: null };
+    }
+    const pattern = paged && searchPattern(search);
+    if (pattern) {
+      const owners = await User.distinct('_id', { role: { $in: ['student', 'vendor'] }, $or: [{ name: pattern }, { email: pattern }] });
+      query.$or = [{ title: pattern }, { description: pattern }, { student: { $in: owners } }];
+    }
+    const matches = Complaint.find(query).select('+escalationReason +escalatedBy')
       .populate('escalatedBy', 'name')
       .populate('student', 'name email role profileImage')
       .populate('resolvedBy', 'name email role')
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1, _id: -1 });
 
+    if (paged) {
+      const { rows: complaints, page, hasMore } = await readPage(matches, req.query.page);
+      return res.json({ success: true, count: complaints.length, complaints, page, hasMore });
+    }
+    const complaints = await matches;
     res.status(200).json({ success: true, count: complaints.length, complaints });
   } catch (err) {
     console.error(err);
@@ -493,82 +522,62 @@ router.get('/analytics', async (req, res) => {
   try {
     const isSubadmin = req.user.role === 'subadmin';
 
-    // 1. User metrics
-    const studentIds = isSubadmin ? await User.find({ role: 'student' }).distinct('_id') : [];
-    const studentCount = isSubadmin ? studentIds.length : await User.countDocuments({ role: 'student' });
-    const vendorCount = isSubadmin ? 0 : await User.countDocuments({ role: 'vendor' });
-    const subadminCount = isSubadmin ? 0 : await User.countDocuments({ role: 'subadmin' });
-
-    // 2. Build txnQuery for transaction stats
-    let txnQuery = { status: 'success' };
-    if (isSubadmin) {
-      // Limit to transactions where a student is involved
-      txnQuery.$or = [{ sender: { $in: studentIds } }, { receiver: { $in: studentIds } }];
-    }
-
-    // 3. Transaction metrics
-    const transactionCount = await Transaction.countDocuments(txnQuery);
-    
-    // Aggregation query matches
-    const volumeMatch = { status: 'success', type: { $in: ['pay', 'send'] } };
-    if (isSubadmin) {
-      volumeMatch.$or = [{ sender: { $in: studentIds } }, { receiver: { $in: studentIds } }];
-    }
-
-    const totalVolumeResult = await Transaction.aggregate([
-      { $match: volumeMatch },
-      { $group: { _id: null, total: { $sum: '$amount' } } },
-    ]);
-    const totalVolume = totalVolumeResult[0]?.total || 0;
-
-    // 4. Transactions distribution by type
-    const distributionMatch = isSubadmin ? txnQuery : {};
-    const txnDistribution = await Transaction.aggregate([
-      ...(isSubadmin ? [{ $match: distributionMatch }] : []),
-      { $group: { _id: '$type', count: { $sum: 1 }, volume: { $sum: '$amount' } } },
-    ]);
-
-    // 5. Pending items counts
-    const pendingKycCount = await User.countDocuments({
-      role: 'student', kycStatus: 'pending', kycDocument: { $exists: true, $nin: ['', null] },
-    });
-
-    const activeComplaintsCountQuery = { ...await supportQueue(req.user.role), status: { $in: ['open', 'in-progress'] } };
-    if (isSubadmin) activeComplaintsCountQuery.escalatedAt = null;
-    const activeComplaintsCount = await Complaint.countDocuments(activeComplaintsCountQuery);
-
-    // 6. Build recent transactions list
-    const recentTransactions = await Transaction.find(isSubadmin ? txnQuery : {})
+    const summary = req.query.view === 'summary';
+    const studentIds = isSubadmin ? await User.distinct('_id', { role: 'student' }) : [];
+    const studentTransactions = isSubadmin ? {
+      $or: [{ sender: { $in: studentIds } }, { receiver: { $in: studentIds } }],
+    } : {};
+    const txnQuery = { status: 'success', ...studentTransactions };
+    const activeComplaintsCount = async () => {
+      const query = await supportQueue(req.user.role);
+      if (isSubadmin) query.escalatedAt = null;
+      return Complaint.countDocuments({ ...query, status: { $in: ['open', 'in-progress'] } });
+    };
+    const recentTransactions = () => Transaction.find(isSubadmin ? txnQuery : {})
       .populate('sender', 'name email role')
       .populate('receiver', 'name email role')
       .sort({ createdAt: -1 })
       .limit(5);
-
-    // Fetch central institute balance
     const { getInstituteFund } = require('../utils/fund');
-    const fund = await getInstituteFund();
-    const instituteBalance = fund.balance;
+    const [
+      studentCount, vendorCount, subadminCount, pendingKycCount, complaints, recent, fund,
+      transactionCount, totalVolumeResult, txnDistribution,
+    ] = await Promise.all([
+      isSubadmin ? studentIds.length : User.countDocuments({ role: 'student' }),
+      isSubadmin ? 0 : User.countDocuments({ role: 'vendor' }),
+      isSubadmin ? 0 : User.countDocuments({ role: 'subadmin' }),
+      User.countDocuments({ role: 'student', kycStatus: 'pending', kycDocument: { $exists: true, $nin: ['', null] } }),
+      activeComplaintsCount(),
+      recentTransactions(),
+      getInstituteFund(),
+      summary ? null : Transaction.countDocuments(txnQuery),
+      summary ? null : Transaction.aggregate([
+        { $match: { ...txnQuery, type: { $in: ['pay', 'send'] } } },
+        { $group: { _id: null, total: { $sum: '$amount' } } },
+      ]),
+      summary ? null : Transaction.aggregate([
+        ...(isSubadmin ? [{ $match: txnQuery }] : []),
+        { $group: { _id: '$type', count: { $sum: 1 }, volume: { $sum: '$amount' } } },
+      ]),
+    ]);
 
     res.status(200).json({
       success: true,
       analytics: {
-        instituteBalance,
+        instituteBalance: fund.balance,
         users: {
           students: studentCount,
           vendors: vendorCount,
           subadmins: subadminCount,
-          total: studentCount + vendorCount + subadminCount + 1, // +1 for main admin
+          total: studentCount + vendorCount + subadminCount + 1,
         },
-        financials: {
-          totalVolume,
+        ...(!summary ? { financials: {
+          totalVolume: totalVolumeResult[0]?.total || 0,
           transactionCount,
           distribution: txnDistribution,
-        },
-        pendingTasks: {
-          kyc: pendingKycCount,
-          complaints: activeComplaintsCount,
-        },
-        recentTransactions,
+        } } : {}),
+        pendingTasks: { kyc: pendingKycCount, complaints },
+        recentTransactions: recent,
       },
     });
   } catch (err) {

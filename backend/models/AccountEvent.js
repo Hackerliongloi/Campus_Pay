@@ -11,5 +11,6 @@ const schema = new mongoose.Schema({
 }, { timestamps: { createdAt: true, updatedAt: false } });
 
 schema.index({ account: 1, createdAt: -1, _id: -1 });
+schema.index({ actor: 1, createdAt: -1, _id: -1 });
 
 module.exports = mongoose.model('AccountEvent', schema);

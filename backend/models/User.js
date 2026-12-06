@@ -100,6 +100,8 @@ const UserSchema = new mongoose.Schema({
 UserSchema.index({ googleSubject: 1 }, { unique: true, partialFilterExpression: { googleSubject: { $type: 'string' } } });
 UserSchema.index({ 'passwordReset.digest': 1 }, { sparse: true });
 UserSchema.index({ role: 1, status: 1, _id: 1 });
+UserSchema.index({ role: 1, createdAt: -1, _id: -1 });
+UserSchema.index({ kycVerifiedBy: 1 });
 
 // Hash password before saving
 UserSchema.pre('save', async function (next) {

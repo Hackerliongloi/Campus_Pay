@@ -40,4 +40,8 @@ const ComplaintSchema = new mongoose.Schema({
   timestamps: true,
 });
 
+ComplaintSchema.index({ student: 1, createdAt: -1, _id: -1 });
+ComplaintSchema.index({ resolvedBy: 1, status: 1 }, { sparse: true });
+ComplaintSchema.index({ escalatedBy: 1 }, { sparse: true });
+
 module.exports = mongoose.model('Complaint', ComplaintSchema);
