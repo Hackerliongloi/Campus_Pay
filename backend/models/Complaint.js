@@ -28,6 +28,9 @@ const ComplaintSchema = new mongoose.Schema({
     type: String,
     default: '',
   },
+  escalatedAt: Date,
+  escalatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', select: false },
+  escalationReason: { type: String, select: false },
   resolvedBy: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',

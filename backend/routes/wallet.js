@@ -13,7 +13,7 @@ const { getInstituteFund } = require('../utils/fund');
 const { notifyKycReviewers } = require('../utils/kyc');
 const { statementWriter } = require('../utils/statement');
 const { getStudentFeeTotal } = require('../utils/fees');
-const { toPaise, paymentError, validId, balanceAtLeast, adjustBalance } = require('../utils/payment');
+const { toPaise, paymentError, validId, balanceAtLeast, adjustBalance, lockStudentWallet } = require('../utils/payment');
 
 router.get('/bills/:id', protect, authorize('student', 'vendor'), async (req, res, next) => {
   try {
@@ -80,6 +80,7 @@ router.post('/transfer', protect, authorize('student'), async (req, res, next) =
         feeAdjustmentPaise: paise, bill: bill?._id, requestId,
       });
 
+      await lockStudentWallet(sender.id, session, { status: 'active', kycStatus: 'approved' });
       if (bill) {
         const claimed = await Bill.updateOne(
           { _id: bill.id, payment: null, canceledAt: null, expiresAt: { $gt: new Date() } },
@@ -154,13 +155,16 @@ router.post('/kyc-upload', protect, authorize('student'), upload.single('kycDocu
   try {
     if (!req.file) throw paymentError(400, 'Select a student ID to upload.');
     const kycDocument = req.file.path?.startsWith('http') ? req.file.path : `/uploads/${req.file.filename}`;
+    const frozen = req.user.status === 'frozen';
     const updated = await User.findOneAndUpdate(
-      { _id: req.user.id, $or: [
+      { _id: req.user.id, status: req.user.status, $or: [
         { kycStatus: 'rejected' },
         { kycStatus: 'pending', kycDocument: { $in: ['', null] } },
+        ...(frozen ? [{ walletReviewDocument: { $exists: false } }] : []),
       ] },
       {
-        $set: { kycStatus: 'pending', kycDocument, kycVerifiedBy: null, kycSubmittedAt: new Date(), kycRejectionReason: '' },
+        $set: { kycStatus: 'pending', kycDocument, kycVerifiedBy: null, kycSubmittedAt: new Date(), kycRejectionReason: '',
+          ...(frozen ? { walletReviewDocument: kycDocument } : {}) },
         $unset: { kycReviewedAt: '' },
       },
       { new: true }

@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const User = require('../models/User');
 
 const toPaise = (amount) => {
   if (!['string', 'number'].includes(typeof amount) || !/^\d+(\.\d{1,2})?$/.test(String(amount).trim())) {
@@ -21,4 +22,11 @@ const adjustBalance = (amounts) => [{
   ])),
 }];
 
-module.exports = { toPaise, paymentError, validId, balanceAtLeast, adjustBalance };
+// A write to the student's account makes ledger changes and a concurrent freeze serialize.
+async function lockStudentWallet(studentId, session, requirements) {
+  const result = await User.updateOne({ _id: studentId, role: 'student', ...requirements },
+    { $inc: { walletActivityVersion: 1 } }, { session, timestamps: false });
+  if (!result.matchedCount) throw paymentError(403, 'The student wallet is locked or unavailable.');
+}
+
+module.exports = { toPaise, paymentError, validId, balanceAtLeast, adjustBalance, lockStudentWallet };

@@ -45,6 +45,7 @@ const formatUserResponse = async (user) => {
     kycSubmittedAt: user.kycSubmittedAt,
     kycReviewedAt: user.kycReviewedAt,
     kycRejectionReason: user.kycRejectionReason,
+    walletReviewSubmitted: Boolean(user.walletReviewDocument),
     bankDetails: user.bankDetails,
     walletBalance,
     totalEarnings: user.totalEarnings,

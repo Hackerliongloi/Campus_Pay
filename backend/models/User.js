@@ -47,6 +47,8 @@ const UserSchema = new mongoose.Schema({
     type: Number,
     default: 0,
   },
+  walletActivityVersion: { type: Number, default: 0, select: false },
+  walletReviewDocument: String,
   mpin: {
     type: String,
     select: false, // Don't return MPIN by default

@@ -44,6 +44,7 @@ router.get('/users', async (req, res) => {
     if (isSubadmin && view === 'reviews') {
       query.kycStatus = 'pending';
       query.kycDocument = { $exists: true, $nin: ['', null] };
+      query.$and = [{ $or: [{ status: { $ne: 'frozen' } }, { $expr: { $eq: ['$kycDocument', '$walletReviewDocument'] } }] }];
     }
 
     const matches = User.find(query);
@@ -107,11 +108,28 @@ router.post('/users/status', async (req, res) => {
 
     const match = { _id: userId };
     if (req.user.role === 'subadmin') match.role = 'student';
-    const target = await User.findOne(match).select('status');
+    const target = await User.findOne(match).select('status role');
     if (!target) return res.status(404).json({ success: false, error: 'User not found.' });
+    if (expectedStatus !== undefined && expectedStatus !== target.status) {
+      return res.status(409).json({ success: false, error: 'The account changed. Refresh the directory before trying again.' });
+    }
+    const freezingStudent = target.role === 'student' && status === 'frozen' && target.status !== 'frozen';
+    if (freezingStudent && req.user.role !== 'admin') {
+      return res.status(403).json({ success: false, error: 'Only an admin can freeze a student wallet.' });
+    }
+    if (freezingStudent && target.status !== 'active') {
+      return res.status(409).json({ success: false, error: 'Only an active student wallet can be frozen.' });
+    }
+    if (target.role === 'student' && target.status === 'frozen') {
+      return res.status(409).json({ success: false, error: 'A sub-admin must approve a newly submitted ID to unlock this wallet.' });
+    }
 
     const user = await User.findOneAndUpdate(
-      { ...match, status: expectedStatus ?? target.status }, { $set: { status } }, { new: true }
+      { ...match, status: target.status },
+      freezingStudent ? {
+        $set: { status, kycStatus: 'rejected', kycRejectionReason: 'Upload a new student ID for a wallet review.' },
+        $unset: { kycReviewedAt: 1, kycVerifiedBy: 1, walletReviewDocument: 1 },
+      } : { $set: { status } }, { new: true }
     ).select('name email role status');
     if (!user) return res.status(409).json({ success: false, error: 'The account changed. Refresh the student list before trying again.' });
 
@@ -119,8 +137,9 @@ router.post('/users/status', async (req, res) => {
     try {
       if (target.status !== status) await Notification.create({
         recipient: user._id,
-        title: 'Account Status Update',
-        message: `Your account status has been updated to ${status.toUpperCase()} by the administrator.`,
+        title: freezingStudent ? 'Student wallet frozen' : 'Account Status Update',
+        message: freezingStudent ? 'Upload a new student ID in the app so a sub-admin can review and unlock your wallet.'
+          : `Your account status has been updated to ${status.toUpperCase()} by the administrator.`,
         type: 'system',
       });
     } catch (err) {
@@ -207,15 +226,21 @@ router.post('/kyc-approve', async (req, res, next) => {
     }
 
     const role = req.user.role === 'subadmin' ? 'student' : { $in: ['student', 'vendor'] };
-    const target = await User.findOne({ _id: vendorId, role }).select('name role kycDocument');
+    const target = await User.findOne({ _id: vendorId, role }).select('name role status kycDocument walletReviewDocument');
     if (!target) throw paymentError(404, 'Identity submission not found.');
+    const walletReview = target.role === 'student' && target.status === 'frozen';
+    if (walletReview && req.user.role !== 'subadmin') throw paymentError(403, 'A sub-admin must review a frozen student wallet.');
+    if (walletReview && (!document || document !== target.kycDocument || document !== target.walletReviewDocument)) {
+      throw paymentError(409, 'Wait for the student to upload a new ID for the wallet review.');
+    }
 
     const reason = action === 'reject'
       ? (typeof rejectionReason === 'string' && rejectionReason.trim().slice(0, 300)) ||
         'Please upload a clearer image of your identity document.'
       : '';
     const reviewed = await User.findOneAndUpdate({
-      _id: target.id, role, kycStatus: 'pending',
+      _id: target.id, role, status: target.status, kycStatus: 'pending',
+      ...(walletReview ? { walletReviewDocument: document } : {}),
       kycDocument: typeof document === 'string' && document ? document : { $exists: true, $nin: ['', null] },
     }, {
       $set: {
@@ -223,15 +248,18 @@ router.post('/kyc-approve', async (req, res, next) => {
         kycVerifiedBy: req.user.id,
         kycReviewedAt: new Date(),
         kycRejectionReason: reason,
+        ...(walletReview && action === 'approve' ? { status: 'active' } : {}),
       },
-    }, { new: true }).select('name role kycStatus kycReviewedAt kycRejectionReason');
+      ...(walletReview ? { $unset: { walletReviewDocument: 1 } } : {}),
+    }, { new: true }).select('name role status kycStatus kycReviewedAt kycRejectionReason');
 
     if (!reviewed) throw paymentError(409, 'This submission changed or was already reviewed. Refresh the queue.');
 
     await Notification.create({
       recipient: reviewed.id,
-      title: action === 'approve' ? 'Identity approved' : 'Identity document needs attention',
-      message: action === 'approve' ? 'Your identity document was approved.' : reason,
+      title: action === 'approve' ? walletReview ? 'Student wallet unlocked' : 'Identity approved' : 'Identity document needs attention',
+      message: action === 'approve' ? walletReview ? 'Your new student ID was approved. Your wallet is active again.'
+        : 'Your identity document was approved.' : reason,
       type: 'kyc',
     }).catch(err => console.error('Failed to notify identity review:', err.message));
 
@@ -245,23 +273,23 @@ router.post('/kyc-approve', async (req, res, next) => {
    COMPLAINT MANAGEMENT
    ========================================================================== */
 
+async function supportQueue(role) {
+  const owners = await User.distinct('_id', { role: role === 'subadmin' ? 'student' : 'vendor' });
+  return role === 'subadmin' ? { student: { $in: owners } }
+    : { $or: [{ student: { $in: owners } }, { escalatedAt: { $ne: null } }] };
+}
+
 // @desc    Get all complaints
 // @route   GET /api/admin/complaints
 router.get('/complaints', async (req, res) => {
   try {
     const { status } = req.query;
-    const query = {};
+    const query = await supportQueue(req.user.role);
     if (status === 'unresolved') query.status = { $in: ['open', 'in-progress'] };
     else if (['open', 'in-progress', 'resolved'].includes(status)) query.status = status;
 
-    if (req.user.role === 'subadmin') {
-      // Sub-admins are restricted to student complaints only
-      const studentUsers = await User.find({ role: 'student' }).select('_id');
-      const studentIds = studentUsers.map((u) => u._id);
-      query.student = { $in: studentIds };
-    }
-
-    const complaints = await Complaint.find(query)
+    const complaints = await Complaint.find(query).select('+escalationReason +escalatedBy')
+      .populate('escalatedBy', 'name')
       .populate('student', 'name email role profileImage')
       .populate('resolvedBy', 'name email role')
       .sort({ createdAt: -1 });
@@ -273,6 +301,38 @@ router.get('/complaints', async (req, res) => {
   }
 });
 
+router.post('/complaints/:id/escalate', authorize('subadmin'), async (req, res, next) => {
+  try {
+    if (!validId(req.params.id)) throw paymentError(404, 'Ticket not found.');
+    const reason = typeof req.body.reason === 'string' ? req.body.reason.trim() : '';
+    if (!reason || reason.length > 1000) throw paymentError(400, 'Enter an escalation reason of up to 1,000 characters.');
+    const ticket = await Complaint.findById(req.params.id).select('student').populate('student', 'role');
+    if (ticket?.student?.role !== 'student') throw paymentError(404, 'Student ticket not found.');
+
+    const updated = await Complaint.findOneAndUpdate(
+      { _id: ticket.id, status: { $ne: 'resolved' }, escalatedAt: null },
+      { $set: { status: 'in-progress', escalatedAt: new Date(), escalatedBy: req.user.id, escalationReason: reason } },
+      { new: true }
+    );
+    if (!updated) throw paymentError(409, 'This ticket has already been escalated or resolved.');
+
+    try {
+      const admins = await User.distinct('_id', { role: 'admin', status: 'active' });
+      await Notification.insertMany([
+        ...admins.map(recipient => ({ recipient, title: 'Student support ticket escalated',
+          message: `“${updated.title}” needs an admin reply.`, type: 'complaint' })),
+        { recipient: ticket.student.id, title: 'Support ticket escalated',
+          message: `“${updated.title}” was sent to an admin for review.`, type: 'complaint' },
+      ]);
+    } catch (err) {
+      console.error('Failed to notify support escalation:', err.message);
+    }
+    res.json({ success: true, complaint: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // @desc    Respond to/resolve student complaint
 // @route   POST /api/admin/complaints/:id/resolve
 router.post('/complaints/:id/resolve', async (req, res, next) => {
@@ -281,17 +341,21 @@ router.post('/complaints/:id/resolve', async (req, res, next) => {
     if (!validId(req.params.id)) throw paymentError(404, 'Ticket not found.');
     if (!response || response.length > 2000) throw paymentError(400, 'Enter a response of up to 2,000 characters.');
 
-    const target = await Complaint.findById(req.params.id).select('student').populate('student', 'role');
-    if (!target || (req.user.role === 'subadmin' && target.student?.role !== 'student')) {
+    const target = await Complaint.findById(req.params.id).select('student escalatedAt').populate('student', 'role');
+    if (!target?.student || (req.user.role === 'subadmin' && target.student.role !== 'student')) {
       throw paymentError(404, 'Ticket not found.');
     }
-
+    const studentTicket = target.student.role === 'student';
+    const isSubadmin = req.user.role === 'subadmin';
+    if (studentTicket && isSubadmin === Boolean(target.escalatedAt)) {
+      throw paymentError(403, isSubadmin ? 'This ticket is awaiting an admin reply.' : 'A sub-admin must escalate this student ticket first.');
+    }
     const complaint = await Complaint.findOneAndUpdate(
-      { _id: target.id, status: { $ne: 'resolved' } },
+      { _id: target.id, status: { $ne: 'resolved' }, ...(studentTicket ? { escalatedAt: isSubadmin ? null : { $ne: null } } : {}) },
       { $set: { response, status: 'resolved', resolvedBy: req.user.id } },
       { new: true }
     );
-    if (!complaint) throw paymentError(409, 'This ticket was already resolved.');
+    if (!complaint) throw paymentError(409, 'The ticket changed or was already resolved. Refresh the queue.');
 
     await Notification.create({
       recipient: complaint.student,
@@ -356,8 +420,8 @@ router.get('/analytics', async (req, res) => {
       role: 'student', kycStatus: 'pending', kycDocument: { $exists: true, $nin: ['', null] },
     });
 
-    const activeComplaintsCountQuery = { status: { $in: ['open', 'in-progress'] } };
-    if (isSubadmin) activeComplaintsCountQuery.student = { $in: studentIds };
+    const activeComplaintsCountQuery = { ...await supportQueue(req.user.role), status: { $in: ['open', 'in-progress'] } };
+    if (isSubadmin) activeComplaintsCountQuery.escalatedAt = null;
     const activeComplaintsCount = await Complaint.countDocuments(activeComplaintsCountQuery);
 
     // 6. Build recent transactions list

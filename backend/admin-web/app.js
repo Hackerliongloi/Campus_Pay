@@ -7,7 +7,7 @@ const routes = {
   payouts: ['Vendor payouts', 'Review requests and record completed bank transfers.', '/redeem-requests'],
   directory: ['Directory', 'Find student and vendor accounts and view their status.', '/users'],
   reviews: ['ID reviews', 'Review submitted identity documents from students and vendors.', '/users'],
-  support: ['Support', 'Review attachments, reply to tickets, and find past resolutions.', '/complaints'],
+  support: ['Support', 'Resolve escalated student tickets and vendor tickets.', '/complaints'],
   team: ['Sub-admins', 'Manage student services staff and their access.', '/users?role=subadmin'],
   notices: ['Notifications', 'Review notifications sent through Campus Pay.', '/notifications'],
 };
@@ -15,8 +15,8 @@ const subadminRoutes = {
   overview: ['Overview', 'Review student IDs, answer support tickets, and check canteen fee charges.', '/analytics'],
   treasury: ['Treasury', 'View the institute balance and funding history.', '/institute-funds/history'],
   directory: ['Students', 'Find student accounts and review their status and canteen fee charges.', '/users'],
-  reviews: ['ID reviews', 'Review submitted student identity documents.', '/users'],
-  support: ['Support', 'Reply to student tickets and view past resolutions.', '/complaints'],
+  reviews: ['ID reviews', 'Review student IDs and unlock frozen wallets after verification.', '/users'],
+  support: ['Support', 'Resolve student tickets or escalate them to an admin.', '/complaints'],
   notices: ['Notifications', 'View updates assigned to your account.', '/inbox'],
 };
 const isAdmin = () => user?.role === 'admin';
@@ -37,6 +37,7 @@ const escapeMap = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": 
 const h = value => String(value ?? '').replace(/[&<>"']/g, char => escapeMap[char]);
 const formatDate = value => value ? date.format(new Date(value)) : '—';
 const label = value => labels[value] || value || '—';
+const ticketStatus = row => row.escalatedAt && row.status !== 'resolved' ? 'Awaiting admin' : label(row.status);
 const rupees = value => typeof value === 'number' ? money.format(value) : '—';
 const match = (query, ...values) => values.some(value => String(value ?? '').toLowerCase().includes(query.toLowerCase()));
 const badge = value => `<span class="pill ${['active', 'approved', 'success', 'resolved'].includes(value) ? 'good' :
@@ -264,21 +265,28 @@ function render() {
     }
     case 'reviews': {
       const rows = data.users.filter(row => ['student', 'vendor'].includes(row.role) && row.kycStatus === 'pending'
-        && row.kycDocument && (!filter || row.role === filter) && (!isAdmin() || match(query, row.name, row.email)))
+        && row.kycDocument && (!isAdmin() || row.status !== 'frozen' || row.role !== 'student') && (!filter || row.role === filter) && (!isAdmin() || match(query, row.name, row.email)))
         .sort((first, second) => new Date(first.kycSubmittedAt || first.createdAt) - new Date(second.kycSubmittedAt || second.createdAt));
       root.innerHTML = toolbar('Search identity submissions', isAdmin() ? [['', 'All submissions'], ['student', 'Students'], ['vendor', 'Vendors']] : []) +
-        table('Pending submissions', ['Applicant', 'Role', 'Submitted', 'Action'], rows, row => `<tr>
-          <td>${person(row)}</td><td>${h(label(row.role))}</td><td>${formatDate(row.kycSubmittedAt || row.createdAt)}</td>
+        table('Pending submissions', ['Applicant', 'Review', 'Submitted', 'Action'], rows, row => `<tr>
+          <td>${person(row)}</td><td>${h(row.role === 'student' && row.status === 'frozen' ? 'Wallet unlock' : label(row.role))}</td><td>${formatDate(row.kycSubmittedAt || row.createdAt)}</td>
           <td>${button('Review document', 'review', row._id, 'link-button')}</td></tr>`,
         'No matching ID submissions.', { paged: isAdmin(), serverPaged: !isAdmin(), hasMore: data.hasMore });
       break;
     }
     case 'support': {
-      const rows = data.complaints.filter(row => (filter === 'resolved' ? row.status === 'resolved' : row.status !== 'resolved')
-        && match(query, row.title, row.description, row.student?.name, row.student?.email));
-      root.innerHTML = toolbar('Search support tickets', [['unresolved', 'Needs reply'], ['resolved', 'Resolved']]) +
+      const statuses = [['unresolved', 'Needs reply'], ...(!isAdmin() ? [['escalated', 'Awaiting admin']] : []), ['resolved', 'Resolved']];
+      const rows = data.complaints.filter(row => {
+        if (!match(query, row.title, row.description, row.student?.name, row.student?.email)) return false;
+        if (filter === 'resolved') return row.status === 'resolved';
+        if (row.status === 'resolved') return false;
+        if (filter === 'escalated') return Boolean(row.escalatedAt);
+        return isAdmin() || !row.escalatedAt;
+      });
+      root.innerHTML = toolbar('Search support tickets', statuses) +
         table('Support tickets', ['Subject', 'Submitted by', 'Status', 'Date', 'Action'], rows, row => `<tr>
-          <td><strong>${h(row.title)}</strong></td><td>${person(row.student)}</td><td>${badge(row.status)}</td>
+          <td><strong>${h(row.title)}</strong></td><td>${person(row.student)}</td>
+          <td>${row.escalatedAt && row.status !== 'resolved' ? `<span class="pill">${h(ticketStatus(row))}</span>` : badge(row.status)}</td>
           <td>${formatDate(row.createdAt)}</td><td>${button('View ticket', 'ticket', row._id, 'link-button')}</td></tr>`,
         'No matching tickets.', { paged: true });
       break;
@@ -364,17 +372,27 @@ async function mutate(operation, success) {
 }
 
 function showAccount(row) {
-  const options = ['active', 'frozen', 'suspended'].filter(status => status !== row.status
-    && (status !== 'frozen' || row.role !== 'subadmin'));
+  const student = row.role === 'student';
+  const frozenStudent = student && row.status === 'frozen';
+  const canFreezeStudent = student && row.status === 'active' && isAdmin();
+  const options = (frozenStudent ? [] : ['active', 'frozen', 'suspended']).filter(status => status !== row.status
+    && (status !== 'frozen' || (!student && row.role !== 'subadmin')));
+  const updateStatus = (status, success) => mutate(() => api('/users/status', {
+    method: 'POST', body: { userId: row._id, status, expectedStatus: row.status },
+  }), success);
   showDialog('Account details', details(detail('Name', row.name), detail('Email', row.email), detail('Role', label(row.role)),
     detail('Account status', label(row.status))) +
-    (row.role === 'student' ? '<p id="fee-total" role="status">Loading canteen fee charges…</p>' : '') +
-    form(`<label>Change account status<select name="status" required><option value="">Select a status</option>${options.map(status =>
-      `<option value="${status}">${h(label(status))}</option>`).join('')}</select></label>`, 'Review status change'),
+    (student ? '<p id="fee-total" role="status">Loading canteen fee charges…</p>' : '') +
+    (frozenStudent ? '<p>The student wallet is locked. A sub-admin can unlock it from ID reviews after the student uploads a new ID.</p>' : '') +
+    (canFreezeStudent ? '<div class="actions"><button type="button" id="freeze-student" class="secondary">Freeze student wallet</button></div>' : '') +
+    (options.length ? form(`<label>Change account status<select name="status" required><option value="">Select a status</option>${options.map(status =>
+      `<option value="${status}">${h(label(status))}</option>`).join('')}</select></label>`, 'Review status change') : ''),
   values => showDialog('Confirm account status', `<p>${h(row.name)}’s account will change from ${h(label(row.status).toLowerCase())} to ${h(label(values.status).toLowerCase())}.</p>` +
-    form('', 'Confirm status change'), () => mutate(() => api('/users/status', {
-      method: 'POST', body: { userId: row._id, status: values.status, expectedStatus: row.status },
-    }), 'Account status updated.')));
+    form('', 'Confirm status change'), () => updateStatus(values.status, 'Account status updated.')));
+  dialog.querySelector('#freeze-student')?.addEventListener('click', () => {
+    showDialog('Freeze student wallet', `<p>${h(row.name)} can still view their balance, fees, and history. Payments and refunds will pause until a sub-admin approves a new student ID.</p>` +
+      form('', 'Confirm wallet freeze'), () => updateStatus('frozen', 'Student wallet frozen. The student was asked to upload a new ID.'));
+  });
   if (row.role === 'student') {
     const text = document.querySelector('#fee-total');
     api(`/users/${row._id}/fees`).then(result => {
@@ -384,12 +402,13 @@ function showAccount(row) {
 }
 
 function showReview(row) {
-  showDialog('Review identity document', details(detail('Applicant', row.name), detail('Role', label(row.role)),
+  const walletReview = !isAdmin() && row.role === 'student' && row.status === 'frozen';
+  showDialog(walletReview ? 'Review ID to unlock wallet' : 'Review identity document', details(detail('Applicant', row.name), detail('Role', label(row.role)),
     detail('Submitted', formatDate(row.kycSubmittedAt || row.createdAt))) +
     attachment(row.kycDocument, 'Submitted identity document', true) +
     `<p id="file-status" role="status">Open or preview the document before approving.</p>
     <form id="edit" class="stack">${textBox('Reason for requesting a new ID', 'reason', 300, false)}
-      <div class="actions"><button id="approve-id" name="decision" value="approve" type="submit" disabled>Approve ID</button>
+      <div class="actions"><button id="approve-id" name="decision" value="approve" type="submit" disabled>${walletReview ? 'Approve ID and unlock wallet' : 'Approve ID'}</button>
       <button class="secondary" name="decision" value="reject" type="submit">Request new ID</button></div>
     </form>`, (values, submit) => {
     const action = submit.value;
@@ -399,7 +418,8 @@ function showReview(row) {
     }
     mutate(() => api('/kyc-approve', { method: 'POST', body: {
       vendorId: row._id, document: row.kycDocument, action, rejectionReason: values.reason.trim(),
-    } }), action === 'approve' ? 'Identity approved.' : 'A new identity document was requested.');
+    } }), action === 'approve' ? walletReview ? 'Identity approved and wallet unlocked.' : 'Identity approved.'
+      : 'A new identity document was requested.');
   });
   const ready = () => {
     dialog.querySelector('#approve-id').disabled = false;
@@ -443,15 +463,25 @@ function showPayout(row) {
 
 function showTicket(row) {
   const summary = details(detail('Subject', row.title), detail('Submitted by', row.student?.name),
-    detail('Status', label(row.status)), detail('Date', formatDate(row.createdAt))) +
-    `<p class="text-block">${h(row.description)}</p>` + (row.screenshot ? attachment(row.screenshot, 'Support ticket attachment') : '');
+    detail('Status', ticketStatus(row)), detail('Date', formatDate(row.createdAt))) +
+    `<p class="text-block">${h(row.description)}</p>` + (row.screenshot ? attachment(row.screenshot, 'Support ticket attachment') : '') +
+    (row.escalatedAt ? details(detail('Escalated by', row.escalatedBy?.name), detail('Escalated on', formatDate(row.escalatedAt)),
+      detail('Escalation reason', row.escalationReason)) : '');
   if (row.status === 'resolved') {
     showDialog('Resolved ticket', summary + `<div class="card"><h3>${h(row.resolvedBy ? 'Reply from ' + row.resolvedBy.name : 'Reply')}</h3>
       <p class="text-block">${h(row.response || 'No written reply was recorded.')}</p></div>`);
+  } else if (!isAdmin() && row.escalatedAt) {
+    showDialog('Ticket awaiting admin', summary);
   } else {
-    showDialog('Reply to support ticket', summary + form(textBox('Reply', 'response', 2000), 'Send reply and resolve'),
+    showDialog('Reply to support ticket', summary + form(textBox('Reply', 'response', 2000), 'Send reply and resolve') +
+      (!isAdmin() ? '<div class="actions"><button type="button" id="escalate-ticket" class="secondary">Escalate to admin</button></div>' : ''),
       values => mutate(() => api(`/complaints/${row._id}/resolve`, { method: 'POST', body: { response: values.response } }),
       'Reply sent and ticket resolved.'));
+    dialog.querySelector('#escalate-ticket')?.addEventListener('click', () => {
+      showDialog('Escalate to admin', summary + form(textBox('Reason for escalating (staff only)', 'reason', 1000), 'Send to admin'),
+        values => mutate(() => api(`/complaints/${row._id}/escalate`, { method: 'POST', body: { reason: values.reason } }),
+        'Ticket sent to the admin queue.'));
+    });
   }
 }
 

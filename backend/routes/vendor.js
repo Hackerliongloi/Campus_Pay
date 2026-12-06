@@ -11,7 +11,7 @@ const Bill = require('../models/Bill');
 const InstituteFund = require('../models/InstituteFund');
 const { notifyKycReviewers } = require('../utils/kyc');
 const { getInstituteFund } = require('../utils/fund');
-const { toPaise, paymentError, validId, balanceAtLeast, adjustBalance } = require('../utils/payment');
+const { toPaise, paymentError, validId, balanceAtLeast, adjustBalance, lockStudentWallet } = require('../utils/payment');
 
 router.post('/bills', protect, authorize('vendor'), async (req, res, next) => {
   try {
@@ -252,6 +252,7 @@ router.post('/refund-student', protect, authorize('vendor'), async (req, res, ne
       if (paise > paidPaise - payment.refundedPaise) {
         throw paymentError(400, 'Refund amount exceeds the remaining amount on this payment.');
       }
+      await lockStudentWallet(payment.sender, session, { status: { $ne: 'frozen' } });
       payment.refundedPaise += paise;
       await payment.save({ session });
 

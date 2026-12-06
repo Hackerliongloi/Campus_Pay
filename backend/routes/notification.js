@@ -1,10 +1,71 @@
 const express = require('express');
 const router = express.Router();
 const Notification = require('../models/Notification');
-const { protect } = require('../middleware/auth');
+const { protect, authorize } = require('../middleware/auth');
 
 // Apply auth protection to all routes in this file
 router.use(protect);
+
+const subscribers = new Map();
+let notificationChanges;
+
+function startWatchingNotifications() {
+  if (notificationChanges) return;
+  const stream = Notification.watch([{ $match: { operationType: 'insert' } }]);
+  notificationChanges = stream;
+
+  stream.on('change', ({ fullDocument }) => {
+    for (const response of subscribers.get(String(fullDocument.recipient)) || []) {
+      response.write('data: refresh\n\n');
+    }
+  });
+  const endStreams = () => {
+    if (notificationChanges !== stream) return;
+    notificationChanges = null;
+    for (const responses of subscribers.values()) {
+      for (const response of responses) response.end();
+    }
+    stream.close().catch(() => {});
+  };
+  stream.on('error', endStreams);
+  stream.on('close', endStreams);
+}
+
+router.get('/stream', authorize('student'), (req, res, next) => {
+  try {
+    startWatchingNotifications();
+    const recipient = req.user.id;
+    const connections = subscribers.get(recipient) || new Set();
+    // Limit stale connections while allowing the same student to use multiple devices.
+    if (connections.size >= 5) return res.status(429).json({ success: false, error: 'Too many notification connections.' });
+
+    res.set({
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'X-Accel-Buffering': 'no',
+    });
+    res.flushHeaders();
+
+    connections.add(res);
+    subscribers.set(recipient, connections);
+    const heartbeat = setInterval(() => res.write(': keep-alive\n\n'), 15000);
+    const expiry = setTimeout(() => res.end(), 120000);
+    res.on('close', () => {
+      clearInterval(heartbeat);
+      clearTimeout(expiry);
+      connections.delete(res);
+      if (!connections.size) subscribers.delete(recipient);
+      if (!subscribers.size && notificationChanges) {
+        const stream = notificationChanges;
+        notificationChanges = null;
+        stream.close().catch(() => {});
+      }
+    });
+    res.write('data: refresh\n\n');
+  } catch (error) {
+    next(error);
+  }
+});
 
 // @desc    Get user's notifications
 // @route   GET /api/notifications
