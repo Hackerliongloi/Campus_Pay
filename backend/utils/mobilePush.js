@@ -10,19 +10,29 @@ const maxAttempts = 5;
 const freshnessMs = 60 * 60_000;
 let configured = false;
 
-async function sendToDevice(device, notification, url, accessToken) {
+async function sendToDevice(device, notification, unread, url, accessToken) {
   const response = await fetch(url, {
     method: 'POST',
     headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
     signal: AbortSignal.timeout(8000),
     body: JSON.stringify({ message: {
       token: device.token,
-      notification: { title: 'Campus Pay', body: 'You have a new account update.' },
+      notification: {
+        title: notification.title.trim().slice(0, 100) || 'CampusPay',
+        body: notification.message.trim().slice(0, 250),
+      },
       data: { screen: 'AccountNotifications' },
       android: {
         priority: 'HIGH',
         ttl: '3600s',
-        notification: { channel_id: channelId, tag: String(notification._id), visibility: 'PRIVATE' },
+        notification: {
+          channel_id: channelId,
+          icon: 'notification_icon',
+          color: '#184CCB',
+          notification_count: unread,
+          tag: String(notification._id),
+          visibility: 'PRIVATE',
+        },
       },
     } }),
   });
@@ -43,9 +53,12 @@ async function deliver(notification, auth, url) {
     recipient: user._id, sessionVersion: user.sessionVersion, expiresAt: { $gt: new Date() },
   }).limit(20).lean();
   if (!devices.length) return;
-  const accessToken = await auth.getAccessToken();
+  const [accessToken, unread] = await Promise.all([
+    auth.getAccessToken(),
+    Notification.countDocuments({ recipient: user._id, isRead: false, ...inboxEntries }),
+  ]);
   if (!accessToken) throw new Error('FCM access token unavailable');
-  await Promise.all(devices.map(device => sendToDevice(device, notification, url, accessToken)));
+  await Promise.all(devices.map(device => sendToDevice(device, notification, unread, url, accessToken)));
 }
 
 function startMobilePush() {

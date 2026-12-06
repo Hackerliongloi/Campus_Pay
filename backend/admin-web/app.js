@@ -98,8 +98,8 @@ function login(message = '') {
   app.innerHTML = `
     <main class="login" id="workspace">
       <section class="login-brand">
-        <div class="brand">${brandMark} Campus Pay</div>
-        <h1>Campus Pay Staff</h1>
+        <div class="brand">${brandMark} CampusPay</div>
+        <h1>CampusPay Staff</h1>
         <p>Sign in with the staff credentials assigned to you.</p>
       </section>
       <section class="login-form">
@@ -140,7 +140,7 @@ function enter(account) {
   user = account;
   app.innerHTML = `<div class="shell">
     <aside class="sidebar">
-      <div class="brand">${brandMark}<div>Campus Pay<small>${isAdmin() ? 'Administrator' : 'Sub-admin'}</small></div></div>
+      <div class="brand">${brandMark}<div>CampusPay<small>${isAdmin() ? 'Administrator' : 'Sub-admin'}</small></div></div>
       <nav aria-label="Staff sections">${Object.entries(accessibleRoutes()).map(([key, [title]]) =>
         `<a href="#${key}" data-route="${key}">${title}</a>`).join('')}</nav>
       <div class="account"><strong>${h(account.name)}</strong>${button('Sign out', 'sign-out')}</div>
@@ -182,10 +182,10 @@ async function load() {
       else link.removeAttribute('aria-current');
     });
     const [title, description] = allowed[page];
-    document.title = `${title} | Campus Pay Staff`;
+    document.title = `${title} | CampusPay Staff`;
     app.querySelector('#workspace').innerHTML = `<header class="page-head"><div><h1>${title}</h1><p class="muted">${description}</p></div>${button('Refresh', 'refresh')}</header>
       <p id="notice" class="message" role="status"></p>
-      <p id="page-progress" class="loading-status" role="status" hidden>${loadingIcon}<span></span></p>
+      <p id="page-progress" class="loading-status loading-center" role="status" hidden>${loadingIcon}<span></span></p>
       <div id="content" class="stack"></div>`;
   }
 
@@ -200,7 +200,6 @@ async function load() {
   const existingTable = root.querySelector('.table-card');
   if (existingTable) existingTable.inert = true;
   root.setAttribute('aria-busy', 'true');
-  progress.classList.toggle('loading-center', !data);
   progress.hidden = false;
   progressText.textContent = data ? 'Updating…' : 'Loading…';
   alert.textContent = '';
