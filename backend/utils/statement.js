@@ -1,4 +1,6 @@
 const PDFDocument = require('pdfkit');
+const path = require('node:path');
+const mark = path.join(__dirname, '..', 'branding', 'campus-pay.png');
 
 const date = new Intl.DateTimeFormat('en-IN', {
   day: '2-digit', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata',
@@ -8,9 +10,9 @@ const time = new Intl.DateTimeFormat('en-IN', {
 });
 const number = new Intl.NumberFormat('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const clean = value => String(value || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
-const ink = '#13223A';
+const ink = '#122347';
 const muted = '#50627C';
-const blue = '#174BC6';
+const blue = '#184CCB';
 const margin = 44;
 
 function statementWriter(user, totalPaise) {
@@ -35,13 +37,14 @@ function statementWriter(user, totalPaise) {
 
   function page(first = false) {
     pageNo++;
-    doc.fillColor(blue).font('Helvetica-Bold').fontSize(12).text('CAMPUS PAY', margin, 43);
+    doc.image(mark, margin, 35, { width: 23 });
+    doc.fillColor(ink).font('Helvetica-Bold').fontSize(12).text('CAMPUS PAY', margin + 31, 41);
     doc.fillColor(ink).fontSize(first ? 25 : 17).text('Transaction statement', margin, 63);
     doc.fillColor(muted).font('Helvetica').fontSize(10);
     label(`${user.name}  |  ${user.email}`, margin, first ? 98 : 87, { width });
     if (first) {
       label(`Generated ${date.format(new Date())} (IST)`, margin, 115, { width });
-      doc.roundedRect(margin, 138, width, 45, 7).fill('#EDF3FF');
+      doc.roundedRect(margin, 138, width, 45, 7).fill('#D7F2E7');
       doc.fillColor(ink).font('Helvetica-Bold').fontSize(11);
       label(`Canteen fee balance: INR ${number.format(totalPaise / 100)}`, margin + 12, 156, { width: width - 24 });
     }

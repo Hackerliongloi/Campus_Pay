@@ -52,6 +52,7 @@ const actionLink = (text, route) => `<a href="#${route}">${h(text)}</a>`;
 const person = user => user ? `<strong>${h(user.name)}</strong><small>${h(user.email)}</small>` : '—';
 const detail = (title, value) => `<div><dt>${h(title)}</dt><dd>${h(value || '—')}</dd></div>`;
 const details = (...entries) => `<dl class="details">${entries.join('')}</dl>`;
+const brandMark = '<img class="brand-mark" src="/branding/campus-pay.png" width="42" height="42" alt="">';
 
 let user;
 let page;
@@ -89,7 +90,7 @@ function login(message = '') {
   app.innerHTML = `
     <main class="login" id="workspace">
       <section class="login-brand">
-        <div class="brand"><span class="brand-mark">CP</span> Campus Pay</div>
+        <div class="brand">${brandMark} Campus Pay</div>
         <h1>Campus Pay Staff</h1>
         <p>Sign in with the staff credentials assigned to you.</p>
       </section>
@@ -125,7 +126,7 @@ function enter(account) {
   user = account;
   app.innerHTML = `<div class="shell">
     <aside class="sidebar">
-      <div class="brand"><span class="brand-mark">CP</span><div>Campus Pay<small>${isAdmin() ? 'Administrator' : 'Sub-admin'}</small></div></div>
+      <div class="brand">${brandMark}<div>Campus Pay<small>${isAdmin() ? 'Administrator' : 'Sub-admin'}</small></div></div>
       <nav aria-label="Staff sections">${Object.entries(accessibleRoutes()).map(([key, [title]]) =>
         `<a href="#${key}" data-route="${key}">${title}</a>`).join('')}</nav>
       <div class="account"><strong>${h(account.name)}</strong>${button('Sign out', 'sign-out')}</div>

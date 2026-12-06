@@ -20,6 +20,10 @@ app.use(
   })
 );
 
+app.get('/branding/campus-pay.png', (_req, res) => {
+  res.sendFile(path.join(__dirname, 'branding', 'campus-pay.png'));
+});
+
 // The administrator website and its cookie-authenticated API use the same origin.
 app.use('/admin', express.json({ limit: '16kb' }), require('./routes/adminWebsite'));
 
