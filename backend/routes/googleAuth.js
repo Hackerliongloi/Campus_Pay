@@ -37,18 +37,10 @@ function signupGrant(identity) {
   });
 }
 
-function callbackPage(res, state, params, status = 200) {
+function returnToApp(res, state, params) {
   const url = new URL(callback);
   url.search = new URLSearchParams({ state, ...params }).toString();
-  // Values are generated random strings or fixed error identifiers, all URL-encoded.
-  res.status(status).type('html').set({
-    'Referrer-Policy': 'no-referrer',
-    'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
-  }).send(`<!doctype html><html lang="en"><head><meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1"><title>Campus Pay</title></head>
-    <body><main><h1>Campus Pay</h1><p>${params.code ? 'Google sign-in is ready.' : 'Google sign-in could not be completed.'}</p>
-    ${isCode(state) ? `<p><a href="${url.href.replaceAll('&', '&amp;')}">Return to Campus Pay</a></p>` : '<p>Return to the app and start again.</p>'}
-    </main></body></html>`);
+  res.set('Referrer-Policy', 'no-referrer').location(url.href).status(303).end();
 }
 
 module.exports = function googleAuthRouter(generateToken, formatUserResponse) {
@@ -88,16 +80,16 @@ module.exports = function googleAuthRouter(generateToken, formatUserResponse) {
   router.get('/callback', async (req, res, next) => {
     const config = googleConfig();
     const { state, code, error } = req.query;
-    if (!config || !isCode(state)) return callbackPage(res, '', { error: 'expired' }, 400);
+    if (!config || !isCode(state)) return res.status(400).type('text').send(expired);
     try {
       const flow = await GoogleSignIn.findOneAndUpdate(
         { _id: state, status: 'pending', expiresAt: { $gt: new Date() } },
         { $set: { status: 'processing' }, $unset: { googleVerifier: 1, nonce: 1 } },
         { new: false }
       );
-      if (!flow) return callbackPage(res, state, { error: 'expired' }, 400);
+      if (!flow) return returnToApp(res, state, { error: 'expired' });
       if (error || typeof code !== 'string' || code.length > 4096 || !code) {
-        return callbackPage(res, state, { error: error === 'access_denied' ? 'canceled' : 'failed' });
+        return returnToApp(res, state, { error: error === 'access_denied' ? 'canceled' : 'failed' });
       }
       let profile;
       try {
@@ -108,18 +100,18 @@ module.exports = function googleAuthRouter(generateToken, formatUserResponse) {
             grant_type: 'authorization_code', code_verifier: flow.googleVerifier,
           }),
         });
-        if (!response.ok) return callbackPage(res, state, { error: 'failed' });
+        if (!response.ok) return returnToApp(res, state, { error: 'failed' });
         const { id_token } = await response.json();
-        if (typeof id_token !== 'string') return callbackPage(res, state, { error: 'failed' });
+        if (typeof id_token !== 'string') return returnToApp(res, state, { error: 'failed' });
         profile = (await google.verifyIdToken({ idToken: id_token, audience: config.clientId })).getPayload();
       } catch {
-        return callbackPage(res, state, { error: 'failed' });
+        return returnToApp(res, state, { error: 'failed' });
       }
       const email = typeof profile?.email === 'string' ? profile.email.trim().toLowerCase() : '';
       if (typeof profile?.sub !== 'string' || profile.sub.length > 255 || !profile.sub ||
           profile.nonce !== flow.nonce || profile.email_verified !== true || email.length > 254 ||
           !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-        return callbackPage(res, state, { error: 'failed' });
+        return returnToApp(res, state, { error: 'failed' });
       }
       const receipt = random();
       const ready = await GoogleSignIn.updateOne({ _id: state, status: 'processing', expiresAt: { $gt: new Date() } }, {
@@ -127,8 +119,8 @@ module.exports = function googleAuthRouter(generateToken, formatUserResponse) {
           subject: profile.sub, email, name: typeof profile.name === 'string' ? profile.name.slice(0, 100) : '',
         } },
       });
-      if (!ready.modifiedCount) return callbackPage(res, state, { error: 'expired' }, 400);
-      return callbackPage(res, state, { code: receipt });
+      if (!ready.modifiedCount) return returnToApp(res, state, { error: 'expired' });
+      return returnToApp(res, state, { code: receipt });
     } catch (err) {
       next(err);
     }
