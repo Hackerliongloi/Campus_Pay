@@ -113,7 +113,6 @@ dd { margin: .2rem 0 0; font-weight: 650; overflow-wrap: anywhere; }
 #page-progress:not([hidden]) {
   position: fixed; top: 50%; left: 50%; z-index: 5; transform: translate(-50%, -50%);
   width: min(16rem, calc(100% - 2rem)); margin: 0; pointer-events: none;
-  background: var(--paper); border: 1px solid var(--line); border-radius: 20px; box-shadow: 0 18px 48px #12234726;
 }
 .table-card[inert] { opacity: .65; }
 .login { min-height: 100dvh; display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); }

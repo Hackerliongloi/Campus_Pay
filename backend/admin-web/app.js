@@ -2,9 +2,9 @@ const app = document.querySelector('#app');
 const dialog = document.querySelector('#dialog');
 const dialogBody = document.querySelector('#dialog-body');
 const inspections = {
-  'inspect-students': { role: 'student', title: 'Student accounts' },
-  'inspect-vendors': { role: 'vendor', title: 'Vendor accounts' },
-  'inspect-subadmins': { role: 'subadmin', title: 'Sub-admin accounts' },
+  'inspect-students': { role: 'student', title: 'Student accounts', search: 'Search students by name or email' },
+  'inspect-vendors': { role: 'vendor', title: 'Vendor accounts', search: 'Search vendors by name or email' },
+  'inspect-subadmins': { role: 'subadmin', title: 'Sub-admin accounts', search: 'Search sub-admins by name or email' },
 };
 const routes = {
   overview: ['Overview', 'Monitor account activity and open work across Campus Pay.', '/analytics?view=summary'],
@@ -288,21 +288,26 @@ function render() {
   switch (page) {
     case 'overview': {
       const a = data.analytics;
+      const rows = a.recentTransactions.filter(item => match(query, item.transaction_id, label(item.type),
+        item.sender?.name || 'Institute', item.receiver?.name, item.amount, rupees(item.amount),
+        label(item.status), formatDate(item.createdAt)));
       root.innerHTML = `<div class="grid">
         ${gridCard('Institute balance', rupees(a.instituteBalance))}
         ${gridCard('Students', number.format(a.users.students), isAdmin() ? 'inspect-students' : 'directory')}
         ${isAdmin() ? gridCard('Vendor accounts', number.format(a.users.vendors), 'inspect-vendors') : gridCard('IDs awaiting review', number.format(a.pendingTasks.kyc), 'reviews')}
         ${gridCard('Open tickets', number.format(a.pendingTasks.complaints), 'support')}
       </div>
-      ${table('Recent transactions', ['Transaction', 'Parties', 'Amount', 'Status', 'Date'], a.recentTransactions, item => `<tr>
+      ${toolbar('Search recent transactions')}
+      ${table('Recent transactions', ['Transaction', 'Parties', 'Amount', 'Status', 'Date'], rows, item => `<tr>
         <td><strong>${h(label(item.type))}</strong><small>${h(item.transaction_id)}</small></td>
         <td>${h(item.sender?.name || 'Institute')}${item.receiver ? ` to ${h(item.receiver.name)}` : ''}</td>
         <td class="numeric">${rupees(item.amount)}</td><td>${badge(item.status)}</td><td>${formatDate(item.createdAt)}</td></tr>`,
-      'No recent transactions.', { action: actionLink('Review IDs', 'reviews') })}`;
+      query ? 'No matching transactions.' : 'No recent transactions.', { action: actionLink('Review IDs', 'reviews') })}`;
       break;
     }
     case 'treasury': {
-      const rows = data.history.filter(row => match(query, row.description, row.transaction_id, row.sender?.name, formatDate(row.createdAt)));
+      const rows = data.history.filter(row => match(query, row.description, row.transaction_id, row.sender?.name,
+        row.amount, rupees(row.amount), formatDate(row.createdAt)));
       root.innerHTML = toolbar('Search funding entries') + table('Funding history', ['Entry', 'Recorded by', 'Amount', 'Date'], rows, row => `<tr>
         <td><strong>${h(row.description || 'Institute funds')}</strong><small>${h(row.transaction_id)}</small></td>
         <td>${h(row.sender?.name || 'System')}</td><td class="numeric">${rupees(row.amount)}</td><td>${formatDate(row.createdAt)}</td></tr>`,
@@ -310,7 +315,8 @@ function render() {
       break;
     }
     case 'payouts': {
-      const rows = data.requests.filter(row => match(query, row.sender?.name, row.sender?.email, row.transaction_id)
+      const rows = data.requests.filter(row => match(query, row.sender?.name, row.sender?.email, row.transaction_id,
+        row.amount, rupees(row.amount), row.status === 'approved' ? 'Awaiting transfer' : label(row.status), formatDate(row.createdAt))
         && (!filter || row.status === filter));
       root.innerHTML = toolbar('Search payout requests', [['', 'All requests'], ['pending', 'Pending approval'], ['approved', 'Awaiting transfer']]) +
         table('Payout queue', ['Merchant', 'Amount', 'Status', 'Requested', 'Action'], rows, row => `<tr>
@@ -331,12 +337,12 @@ function render() {
     case 'inspect-students':
     case 'inspect-vendors':
     case 'inspect-subadmins': {
-      const { role, title } = inspections[page];
+      const { role, title, search } = inspections[page];
       const staff = role === 'subadmin';
       const statuses = [['', 'All statuses'], ['active', 'Active'], ['suspended', 'Suspended'], ...(!staff ? [['frozen', 'Frozen']] : [])];
       const action = staff ? button('Add sub-admin', 'add-staff', '', 'primary')
         : role === 'student' ? button('Freeze all accounts', 'freeze-all') : '';
-      root.innerHTML = toolbar('Search by name or email', statuses) +
+      root.innerHTML = toolbar(search, statuses) +
         table(title, ['Name', 'Access', staff ? 'Created' : 'Identity', 'Action'], data.users, row => `<tr>
           <td>${person(row)}</td><td>${badge(row.status)}</td><td>${staff ? formatDate(row.createdAt) : badge(row.kycStatus)}</td>
           <td>${button('Inspect', 'inspect', row._id, 'link-button')}</td></tr>`, 'No matching accounts.',
@@ -532,17 +538,37 @@ async function showInspection(id, role) {
       detail('ID reviews', number.format(identityReviews)),
       detail('Tickets resolved', number.format(resolvedTickets)),
     ] : [detail('Wallet balance', rupees(account.walletBalance))]));
-  const rows = activity.map(item => `<tr>
+  const renderActivityRow = item => `<tr>
     <td><strong>${h(item.action)}</strong>${item.reference ? `<small>${h(item.reference)}</small>` : ''}</td>
     <td>${h(item.actor?.name || '—')}</td>
     <td>${item.from ? `${h(label(item.from))} → ` : ''}${item.to ? h(label(item.to)) : ''}
       ${typeof item.amountPaise === 'number' ? h(rupees(item.amountPaise / 100)) : item.to ? '' : '—'}</td>
-    <td>${formatDate(item.at)}</td></tr>`).join('');
+    <td>${formatDate(item.at)}</td></tr>`;
   showDialog(title, `<section class="stack"><h3>${h(account.name)}</h3>${accountSummary}
     <div class="actions"><button type="button" class="secondary" id="inspection-status">${statusAction}</button></div></section>
-    <section class="stack"><h3>Recent account activity</h3>${rows ? `<div class="table-scroll" tabindex="0" aria-label="Recent account activity">
+    <section class="stack"><h3>Recent account activity</h3>
+    <input type="search" id="inspection-search" aria-label="Search account activity" placeholder="Search event, actor, reference or amount"${activity.length ? '' : ' disabled'}>
+    ${activity.length ? `<div class="table-scroll" tabindex="0" aria-label="Recent account activity">
     <table><thead><tr><th scope="col">Event</th><th scope="col">Actor</th><th scope="col">Change or amount</th><th scope="col">Date</th></tr></thead>
-    <tbody>${rows}</tbody></table></div>` : '<p class="muted">No account activity was recorded.</p>'}</section>`, null, { mode: 'inspection' });
+    <tbody>${activity.map(renderActivityRow).join('')}</tbody></table></div>
+    <p class="muted" id="inspection-no-results" role="status" hidden>No matching account activity.</p>`
+    : '<p class="muted">No account activity was recorded.</p>'}</section>`, null, { mode: 'inspection' });
+  if (activity.length) {
+    const log = dialog.querySelector('[aria-label="Recent account activity"]');
+    const tbody = log.querySelector('tbody');
+    const empty = dialog.querySelector('#inspection-no-results');
+    dialog.querySelector('#inspection-search').addEventListener('input', event => {
+      const term = event.target.value.trim();
+      const rows = activity.filter(item => {
+        const amount = typeof item.amountPaise === 'number' ? item.amountPaise / 100 : null;
+        return match(term, item.action, item.reference, item.actor?.name, item.actor?.email,
+          label(item.from), label(item.to), formatDate(item.at), amount, rupees(amount));
+      });
+      tbody.innerHTML = rows.map(renderActivityRow).join('');
+      log.hidden = !rows.length;
+      empty.hidden = !!rows.length;
+    });
+  }
   dialog.querySelector('#inspection-status').addEventListener('click', () => {
     const explanation = suspended
       ? account.restoreFrozenWalletOnUnsuspend ? 'Signing in will be available again. The student wallet stays frozen until a sub-admin completes its review.'
