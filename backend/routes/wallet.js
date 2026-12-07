@@ -12,7 +12,7 @@ const { getInstituteFund } = require('../utils/fund');
 const { notifyKycReviewers } = require('../utils/kyc');
 const { statementWriter } = require('../utils/statement');
 const { recordAccountEvent } = require('../utils/accountAudit');
-const { getStudentFeeTotal, getStudentDailySpending, getStudentTotalSpending, studentSpendingDay, STUDENT_DAILY_LIMIT_PAISE } = require('../utils/fees');
+const { getStudentFeeTotal, getStudentDailySpending, studentSpendingDay, STUDENT_DAILY_LIMIT_PAISE } = require('../utils/fees');
 const { toPaise, paymentError, validId, balanceAtLeast, adjustBalance, lockStudentWallet } = require('../utils/payment');
 
 router.get('/bills/:id', protect, authorize('student', 'vendor'), async (req, res, next) => {
@@ -112,12 +112,12 @@ router.post('/transfer', protect, authorize('student'), async (req, res, next) =
 router.get('/fees', protect, authorize('student'), async (req, res, next) => {
   try {
     const day = studentSpendingDay();
-    const [totalPaise, dailySpentPaise, totalSpentPaise] = await Promise.all([
+    const [totalPaise, dailySpentPaise] = await Promise.all([
       getStudentFeeTotal(req.user._id),
       getStudentDailySpending(req.user._id, day),
-      getStudentTotalSpending(req.user._id),
     ]);
-    res.json({ success: true, totalPaise, dailySpentPaise, totalSpentPaise, limitPaise: STUDENT_DAILY_LIMIT_PAISE,
+    // Older Android builds read totalSpentPaise for the same card.
+    res.json({ success: true, totalPaise, dailySpentPaise, totalSpentPaise: totalPaise, limitPaise: STUDENT_DAILY_LIMIT_PAISE,
       remainingPaise: Math.max(0, STUDENT_DAILY_LIMIT_PAISE - dailySpentPaise), resetsAt: day.end });
   } catch (err) {
     next(err);

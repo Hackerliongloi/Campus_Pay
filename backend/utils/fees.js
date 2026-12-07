@@ -4,10 +4,6 @@ const STUDENT_DAILY_LIMIT_PAISE = 80000;
 const INDIA_OFFSET_MS = 330 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-const netPaymentPaise = {
-  $multiply: [{ $round: [{ $multiply: ['$amount', 100] }, 0] }, { $cond: [{ $eq: ['$type', 'refund'] }, -1, 1] }],
-};
-
 function studentSpendingDay(now = new Date()) {
   const start = Math.floor((now.getTime() + INDIA_OFFSET_MS) / DAY_MS) * DAY_MS - INDIA_OFFSET_MS;
   return { start: new Date(start), end: new Date(start + DAY_MS) };
@@ -24,19 +20,10 @@ async function getStudentDailySpending(studentId, { start, end }, session) {
     { $match: {
       $or: [{ type: 'pay' }, { type: 'refund', original: { $elemMatch: { sender: studentId, type: 'pay', createdAt: day } } }],
     } },
-    { $group: { _id: null, totalPaise: { $sum: netPaymentPaise } } },
+    { $group: { _id: null, totalPaise: { $sum: {
+      $multiply: [{ $round: [{ $multiply: ['$amount', 100] }, 0] }, { $cond: [{ $eq: ['$type', 'refund'] }, -1, 1] }],
+    } } } },
   ]).session(session || null);
-  return Math.max(0, summary?.totalPaise || 0);
-}
-
-async function getStudentTotalSpending(studentId) {
-  const [summary] = await Transaction.aggregate([
-    { $match: {
-      status: 'success',
-      $or: [{ sender: studentId, type: 'pay' }, { receiver: studentId, type: 'refund' }],
-    } },
-    { $group: { _id: null, totalPaise: { $sum: netPaymentPaise } } },
-  ]);
   return Math.max(0, summary?.totalPaise || 0);
 }
 
@@ -52,4 +39,4 @@ const getStudentFeeTotal = async (studentId, session) => {
   return summary?.totalPaise || 0;
 };
 
-module.exports = { getStudentFeeTotal, getStudentDailySpending, getStudentTotalSpending, studentSpendingDay, STUDENT_DAILY_LIMIT_PAISE };
+module.exports = { getStudentFeeTotal, getStudentDailySpending, studentSpendingDay, STUDENT_DAILY_LIMIT_PAISE };
