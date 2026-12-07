@@ -1,4 +1,5 @@
 const app = document.querySelector('#app');
+const sessionLoading = document.querySelector('#session-loading');
 const dialog = document.querySelector('#dialog');
 const dialogBody = document.querySelector('#dialog-body');
 const inspections = {
@@ -87,6 +88,22 @@ async function request(path, { method = 'GET', body, signal } = {}) {
 }
 const api = (route, options) => request('api' + route, options);
 
+function showSessionLoading(text) {
+  sessionLoading.hidden = false;
+  sessionLoading.querySelector('span').textContent = text;
+  app.inert = true;
+  sessionLoading.focus();
+}
+
+function hideSessionLoading(focusTarget) {
+  sessionLoading.hidden = true;
+  sessionLoading.querySelector('span').textContent = '';
+  app.inert = false;
+  focusTarget?.focus();
+}
+
+const sessionTimeout = () => AbortSignal.timeout(20_000);
+
 function login(message = '') {
   loadVersion++;
   listRequest?.abort();
@@ -109,29 +126,28 @@ function login(message = '') {
           <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
           <p role="alert" class="message error" data-error>${h(message)}</p>
           <button type="submit">Sign in</button>
-          <p class="loading-status" role="status" data-sign-in-progress hidden>${loadingIcon}<span></span></p>
           <a href="/account/password.html">Forgot password?</a>
         </form>
       </section>
     </main>`;
   document.querySelector('#sign-in').addEventListener('submit', async event => {
     event.preventDefault();
+    if (!sessionLoading.hidden) return;
     const form = event.currentTarget;
     const submit = form.querySelector('button');
     const error = form.querySelector('[data-error]');
-    const progress = form.querySelector('[data-sign-in-progress]');
+    const body = Object.fromEntries(new FormData(form));
     submit.disabled = true;
     error.textContent = '';
-    progress.hidden = false;
-    progress.querySelector('span').textContent = 'Signing in…';
+    showSessionLoading('Signing in…');
     try {
-      const result = await request('session', { method: 'POST', body: Object.fromEntries(new FormData(form)) });
+      const result = await request('session', { method: 'POST', body, signal: sessionTimeout() });
       enter(result.user);
     } catch (err) {
-      error.textContent = err.message;
+      error.textContent = err.name === 'TimeoutError' ? 'Sign-in took too long. Try again.' : err.message;
       submit.disabled = false;
-      progress.hidden = true;
-      progress.querySelector('span').textContent = '';
+    } finally {
+      hideSessionLoading(submit.isConnected ? submit : document.querySelector('#workspace'));
     }
   });
 }
@@ -795,12 +811,19 @@ app.addEventListener('click', async event => {
   const { action, id } = control.dataset;
   const row = id && (data?.users || data?.requests || data?.complaints || []).find(item => item._id === id);
   if (action === 'sign-out') {
+    if (!sessionLoading.hidden) return;
     control.disabled = true;
-    try { await request('session', { method: 'DELETE' }); login(); }
+    showSessionLoading('Signing out…');
+    try { await request('session', { method: 'DELETE', signal: sessionTimeout() }); login(); }
     catch (error) {
       control.disabled = false;
       const alert = document.querySelector('#notice');
-      if (alert) { alert.classList.add('error'); alert.textContent = error.message; }
+      if (alert) {
+        alert.classList.add('error');
+        alert.textContent = error.name === 'TimeoutError' ? 'Sign-out took too long. Try again.' : error.message;
+      }
+    } finally {
+      hideSessionLoading(control.isConnected ? control : document.querySelector('#sign-in [name="email"]'));
     }
   }
   if (action === 'refresh') load();

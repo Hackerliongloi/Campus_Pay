@@ -38,6 +38,8 @@ small { font-size: .83rem; }
 .skip { position: absolute; left: -999rem; }
 .skip:focus { left: 1rem; top: 1rem; z-index: 10; padding: .7rem; background: white; }
 .startup { min-height: 100dvh; display: grid; place-content: center; padding: 1rem; }
+.session-loading[hidden] { display: none; }
+.session-loading { position: fixed; inset: 0; z-index: 20; background: var(--canvas); outline: none; }
 .loading-status:not([hidden]) { display: flex; align-items: center; gap: .75rem; color: var(--muted); font-size: .9rem; }
 .loading-center:not([hidden]) { flex-direction: column; justify-content: center; min-height: 12rem; padding: 1.4rem; text-align: center; }
 .loading-center .loading-icon { width: clamp(5.5rem, 19vw, 7rem); height: auto; }
