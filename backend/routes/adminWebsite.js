@@ -16,6 +16,7 @@ const cookieOptions = {
 };
 const sessionAge = 2 * 60 * 60;
 const assets = path.join(__dirname, '..', 'admin-web');
+const productionStaffOrigin = 'https://campuspay-staff.vercel.app';
 const staffAccount = user => ({ name: user.name, email: user.email, role: user.role });
 
 router.use((req, res, next) => {
@@ -24,7 +25,10 @@ router.use((req, res, next) => {
   if (!['GET', 'HEAD'].includes(req.method)) {
     const host = req.get('host');
     const origin = req.get('origin');
-    const allowed = host && (origin === `https://${host}` || (!cookieOptions.secure && origin === `http://${host}`));
+    const sameOrigin = host && (origin === `https://${host}` || (!cookieOptions.secure && origin === `http://${host}`));
+    // The Vercel staff site proxies its session and API requests to this service.
+    const fromStaffSite = cookieOptions.secure && origin === productionStaffOrigin;
+    const allowed = sameOrigin || fromStaffSite;
     if (!allowed) return res.status(403).json({ success: false, error: 'Open the Campus Pay admin website to make changes.' });
   }
   next();

@@ -1,0 +1,16 @@
+.env*
+.vercel/
+dist/
+frontend/
+mobile/
+backend/.env*
+backend/node_modules/
+backend/uploads/
+backend/account-web/
+backend/config/
+backend/middleware/
+backend/models/
+backend/routes/
+backend/utils/
+backend/*.js
+backend/*.json
