@@ -17,6 +17,8 @@ const cookieOptions = {
 const sessionAge = 2 * 60 * 60;
 const assets = path.join(__dirname, '..', 'admin-web');
 const productionStaffOrigin = 'https://campuspay-staff.vercel.app';
+const fromStaffSite = req => req.get('origin') === productionStaffOrigin;
+const sessionCookieOptions = req => ({ ...cookieOptions, secure: cookieOptions.secure || fromStaffSite(req) });
 const staffAccount = user => ({ name: user.name, email: user.email, role: user.role });
 
 router.use((req, res, next) => {
@@ -27,8 +29,7 @@ router.use((req, res, next) => {
     const origin = req.get('origin');
     const sameOrigin = host && (origin === `https://${host}` || (!cookieOptions.secure && origin === `http://${host}`));
     // The Vercel staff site proxies its session and API requests to this service.
-    const fromStaffSite = cookieOptions.secure && origin === productionStaffOrigin;
-    const allowed = sameOrigin || fromStaffSite;
+    const allowed = sameOrigin || fromStaffSite(req);
     if (!allowed) return res.status(403).json({ success: false, error: 'Open the Campus Pay admin website to make changes.' });
   }
   next();
@@ -46,7 +47,8 @@ router.post('/session', async (req, res, next) => {
     if (!user || !await user.matchPassword(password)) {
       return res.status(401).json({ success: false, error: 'Invalid staff credentials.' });
     }
-    if (cookieOptions.secure && !process.env.JWT_SECRET) {
+    const options = sessionCookieOptions(req);
+    if (options.secure && !process.env.JWT_SECRET) {
       return res.status(503).json({ success: false, error: 'The administrator website is not configured.' });
     }
 
@@ -54,15 +56,15 @@ router.post('/session', async (req, res, next) => {
       { id: user.id, version: user.sessionVersion }, process.env.JWT_SECRET || 'campus_pay_local_secret_key_123456789',
       { audience: adminAudience, expiresIn: sessionAge }
     );
-    res.cookie(cookieName, token, { ...cookieOptions, maxAge: sessionAge * 1000 });
+    res.cookie(cookieName, token, { ...options, maxAge: sessionAge * 1000 });
     res.json({ success: true, user: staffAccount(user) });
   } catch (err) {
     next(err);
   }
 });
 
-router.delete('/session', (_req, res) => {
-  res.clearCookie(cookieName, cookieOptions);
+router.delete('/session', (req, res) => {
+  res.clearCookie(cookieName, sessionCookieOptions(req));
   res.json({ success: true });
 });
 
