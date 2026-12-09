@@ -13,17 +13,20 @@ const { notifyKycReviewers } = require('../utils/kyc');
 const { statementWriter } = require('../utils/statement');
 const { recordAccountEvent } = require('../utils/accountAudit');
 const { getStudentFeeTotal, getStudentDailySpending, studentSpendingDay, STUDENT_DAILY_LIMIT_PAISE } = require('../utils/fees');
-const { toPaise, paymentError, validId, balanceAtLeast, adjustBalance, lockStudentWallet } = require('../utils/payment');
+const { toPaise, paymentError, validId, balanceAtLeast, adjustBalance, lockStudentWallet, vendorBillPayer } = require('../utils/payment');
+const { accountUsername, usernameLookup } = require('../utils/username');
 
 router.get('/bills/:id', protect, authorize('student', 'vendor'), async (req, res, next) => {
   try {
     if (!validId(req.params.id)) throw paymentError(404, 'Bill not found.');
     const query = { _id: req.params.id };
     if (req.user.role === 'vendor') query.vendor = req.user.id;
-    const bill = await Bill.findOne(query).populate('vendor', 'name email');
+    const bill = await Bill.findOne(query).populate('vendor', 'name username role');
     if (!bill || !bill.vendor) throw paymentError(404, 'Bill not found.');
+    const payer = req.user.role === 'vendor' ? await vendorBillPayer(bill) : undefined;
+    res.set('Cache-Control', 'no-store');
     res.json({ success: true, bill: {
-      ...bill.toSummary(), vendorName: bill.vendor.name, vendorEmail: bill.vendor.email,
+      ...bill.toSummary(), vendorName: bill.vendor.name, vendorUsername: accountUsername(bill.vendor), payer,
     } });
   } catch (err) {
     next(err);
@@ -32,9 +35,11 @@ router.get('/bills/:id', protect, authorize('student', 'vendor'), async (req, re
 
 router.post('/transfer', protect, authorize('student'), async (req, res, next) => {
   try {
-    const { receiverEmail, amount, description, mpin, billId, requestId } = req.body;
+    const { receiverEmail, receiverUsername, amount, description, mpin, billId, requestId } = req.body;
     const amountPaise = billId ? null : toPaise(amount);
-    if (billId ? !validId(billId) : !amountPaise || typeof receiverEmail !== 'string') {
+    const manualRecipient = receiverUsername !== undefined ? usernameLookup(receiverUsername, 'vendor')
+      : typeof receiverEmail === 'string' && receiverEmail.trim() ? { email: receiverEmail.trim() } : null;
+    if (billId ? !validId(billId) : !amountPaise || !manualRecipient) {
       throw paymentError(400, 'Enter a valid vendor and amount, or scan a bill QR.');
     }
     if (requestId !== undefined && (typeof requestId !== 'string' || !/^[a-zA-Z0-9-]{1,80}$/.test(requestId))) {
@@ -65,7 +70,7 @@ router.post('/transfer', protect, authorize('student'), async (req, res, next) =
       if (bill && bill.expiresAt <= new Date()) throw paymentError(410, 'This bill has expired.');
 
       const receiver = await User.findOne({
-        ...(bill ? { _id: bill.vendor } : { email: receiverEmail.trim() }),
+        ...(bill ? { _id: bill.vendor } : manualRecipient),
         role: 'vendor',
         kycStatus: 'approved',
         status: 'active',
@@ -197,7 +202,9 @@ router.get('/history', protect, async (req, res) => {
     const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 10));
     const skip = (page - 1) * limit;
 
-    const search = req.query.search;
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 254) : '';
+    const { role } = req.user;
+    const isStaff = ['admin', 'subadmin'].includes(role);
     let query = {};
 
     if (req.user.role === 'admin') {
@@ -223,13 +230,13 @@ router.get('/history', protect, async (req, res) => {
     }
 
     if (search) {
-      // Find users whose name or email matches search (case-insensitive)
-      const matchingUsers = await User.find({
-        $or: [
-          { name: { $regex: search, $options: 'i' } },
-          { email: { $regex: search, $options: 'i' } }
-        ]
-      }).select('_id');
+      const literal = value => ({ $regex: value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' });
+      const filters = [{ name: literal(search) }, { username: literal(search.replace(/^@/, '') || search) }];
+      const exactUsername = usernameLookup(search);
+      if (exactUsername?._id) filters.push(exactUsername);
+      if (isStaff) filters.push({ email: literal(search) });
+      if (role === 'vendor') filters.push({ role: 'student', email: literal(search) });
+      const matchingUsers = await User.find({ $or: filters }).select('_id');
       const matchingUserIds = matchingUsers.map((u) => u._id);
 
       // If we already have a restriction, we intersect it
@@ -257,17 +264,26 @@ router.get('/history', protect, async (req, res) => {
       }
     }
 
+    const identityFields = 'name username role profileImage' + (role === 'student' ? '' : ' email');
     const [total, transactions] = await Promise.all([
       Transaction.countDocuments(query),
       Transaction.find(query)
-        .populate('sender', 'name email role profileImage')
-        .populate('receiver', 'name email role profileImage')
+        .populate('sender', identityFields)
+        .populate('receiver', identityFields)
         .sort({ createdAt: -1, _id: -1 })
         .skip(skip)
         .limit(limit)
         .lean(),
     ]);
 
+    for (const transaction of transactions) {
+      for (const account of [transaction.sender, transaction.receiver]) {
+        if (!account) continue;
+        account.username = accountUsername(account);
+        if (!isStaff && account.role !== 'student') delete account.email;
+      }
+    }
+    res.set('Cache-Control', 'no-store');
     res.status(200).json({
       success: true,
       count: transactions.length,

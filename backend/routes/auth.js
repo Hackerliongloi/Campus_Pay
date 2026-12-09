@@ -12,6 +12,7 @@ const upload = require('../middleware/upload');
 const { protect, staffRoles } = require('../middleware/auth');
 const googleConfig = require('../config/googleAuth');
 const googleAuthRouter = require('./googleAuth');
+const { accountRoles, accountUsername, customUsernamePattern, normalizeUsername, usernameHelp } = require('../utils/username');
 
 // Helper: Generate Session JWT Token
 const generateToken = user => {
@@ -31,6 +32,8 @@ const formatUserResponse = async (user) => {
   return {
     id: user._id,
     name: user.name,
+    username: accountUsername(user),
+    canChooseUsername: accountRoles.includes(user.role) ? !user.username : undefined,
     email: user.email,
     role: user.role,
     profileImage: user.profileImage,
@@ -59,6 +62,7 @@ const uploadUrl = (file) => !file ? '' : file.path?.startsWith('http') ? file.pa
 const textField = (value) => typeof value === 'string' ? value.trim() : '';
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const duplicateEmail = { success: false, code: 'EMAIL_IN_USE', error: 'This email already has an account. Please sign in.' };
+const duplicateUsername = { success: false, code: 'USERNAME_IN_USE', error: 'This username is taken. Choose another one.' };
 const emailExists = (email) => User.exists({ email }).collation({ locale: 'en', strength: 2 });
 
 async function requireGoogleSignup(req, _res, next) {
@@ -87,10 +91,14 @@ async function createAccount(req, res, next) {
     const name = textField(req.body.name);
     const { email } = identity;
     const { role, mpin } = req.body;
+    const username = normalizeUsername(req.body.username);
     const kycDocument = uploadUrl(req.files?.kycDocument?.[0]);
 
-    if (!['student', 'vendor'].includes(role)) {
+    if (!accountRoles.includes(role)) {
       return res.status(400).json({ success: false, error: 'Choose a student or vendor account.' });
+    }
+    if (req.body.username !== undefined && !customUsernamePattern.test(username)) {
+      return res.status(400).json({ success: false, error: usernameHelp });
     }
     if (name.length < 2 || name.length > 100 || !emailPattern.test(email) || email.length > 254) {
       return res.status(400).json({ success: false, error: 'Enter a full name of 2 to 100 characters and a valid email address.' });
@@ -112,9 +120,11 @@ async function createAccount(req, res, next) {
     }
 
     if (await emailExists(email)) return res.status(409).json(duplicateEmail);
+    if (username) await User.init();
 
     const user = await User.create({
       name, email, role, mpin, bankDetails, kycDocument, kycStatus: 'pending', kycSubmittedAt: new Date(),
+      ...(username && { username }),
       googleSubject: identity.sub, isVerified: true,
       profileImage: uploadUrl(req.files?.profileImage?.[0]),
     });
@@ -124,7 +134,7 @@ async function createAccount(req, res, next) {
     res.status(201).json({ success: true, token: generateToken(user), user: await formatUserResponse(user) });
   } catch (err) {
     if (err.code === 11000) {
-      return res.status(409).json(duplicateEmail);
+      return res.status(409).json(err.keyPattern?.username ? duplicateUsername : duplicateEmail);
     }
     next(err);
   }
@@ -243,14 +253,26 @@ router.post('/reset-password', async (req, res, next) => {
 // @access  Private
 router.put('/update-profile', protect, upload.single('profileImage'), async (req, res) => {
   try {
-    const { name } = req.body;
+    const { name, username: submittedUsername } = req.body;
     const updateData = {};
 
     if (name) {
-      if (name.trim().length < 2) {
-        return res.status(400).json({ success: false, error: 'Name must be at least 2 characters long' });
+      if (textField(name).length < 2 || textField(name).length > 100) {
+        return res.status(400).json({ success: false, error: 'Enter a name of 2 to 100 characters.' });
       }
       updateData.name = name.trim();
+    }
+
+    if (submittedUsername !== undefined) {
+      const username = normalizeUsername(submittedUsername);
+      if (!accountRoles.includes(req.user.role)) {
+        return res.status(403).json({ success: false, error: 'Only students and vendors can set a payment username.' });
+      }
+      if (!customUsernamePattern.test(username)) {
+        return res.status(400).json({ success: false, error: usernameHelp });
+      }
+      await User.init();
+      updateData.username = username;
     }
 
     if (req.file) {
@@ -259,20 +281,26 @@ router.put('/update-profile', protect, upload.single('profileImage'), async (req
     }
 
     if (Object.keys(updateData).length === 0) {
-      return res.status(400).json({ success: false, error: 'Please provide name or profile image to update' });
+      return res.status(400).json({ success: false, error: 'Provide a name, username, or profile photo to update.' });
     }
 
     const user = await mongoose.connection.transaction(async session => {
-      const updated = await User.findByIdAndUpdate(req.user.id, { $set: updateData }, { new: true, session });
+      const filter = { _id: req.user.id };
+      if (updateData.username) filter.username = { $exists: false };
+      const updated = await User.findOneAndUpdate(filter, { $set: updateData }, { new: true, session });
       if (!updated) return null;
       await recordAccountEvent({
         account: updated.id, actor: req.user.id,
-        action: updateData.name && updateData.profileImage ? 'Name and profile photo updated'
+        action: updateData.username ? 'Payment username updated'
+          : updateData.name && updateData.profileImage ? 'Name and profile photo updated'
           : updateData.profileImage ? 'Profile photo updated' : 'Account name updated',
       }, session);
       return updated;
     });
-    if (!user) return res.status(404).json({ success: false, error: 'User not found.' });
+    if (!user) {
+      if (updateData.username) return res.status(409).json({ success: false, error: 'You already have a permanent payment username.' });
+      return res.status(404).json({ success: false, error: 'User not found.' });
+    }
 
     res.status(200).json({
       success: true,
@@ -280,6 +308,7 @@ router.put('/update-profile', protect, upload.single('profileImage'), async (req
       user: await formatUserResponse(user),
     });
   } catch (err) {
+    if (err.code === 11000 && err.keyPattern?.username) return res.status(409).json(duplicateUsername);
     console.error(err);
     res.status(500).json({ success: false, error: 'Failed to update profile. Server error.' });
   }

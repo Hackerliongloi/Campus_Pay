@@ -7,6 +7,9 @@ const UserSchema = new mongoose.Schema({
     required: [true, 'Please add a name'],
     trim: true,
   },
+  username: {
+    type: String,
+  },
   email: {
     type: String,
     required: [true, 'Please add an email'],
@@ -98,6 +101,7 @@ const UserSchema = new mongoose.Schema({
 });
 
 UserSchema.index({ googleSubject: 1 }, { unique: true, partialFilterExpression: { googleSubject: { $type: 'string' } } });
+UserSchema.index({ username: 1 }, { unique: true, partialFilterExpression: { username: { $type: 'string' } } });
 UserSchema.index({ 'passwordReset.digest': 1 }, { sparse: true });
 UserSchema.index({ role: 1, status: 1, _id: 1 });
 UserSchema.index({ role: 1, createdAt: -1, _id: -1 });

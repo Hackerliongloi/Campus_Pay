@@ -12,7 +12,7 @@ const InstituteFund = require('../models/InstituteFund');
 const { recordAccountEvent } = require('../utils/accountAudit');
 const { notifyKycReviewers } = require('../utils/kyc');
 const { getInstituteFund } = require('../utils/fund');
-const { toPaise, paymentError, validId, balanceAtLeast, adjustBalance, lockStudentWallet } = require('../utils/payment');
+const { toPaise, paymentError, validId, balanceAtLeast, adjustBalance, lockStudentWallet, vendorBillPayer } = require('../utils/payment');
 
 router.post('/bills', protect, authorize('vendor'), async (req, res, next) => {
   try {
@@ -44,7 +44,8 @@ router.post('/bills/:id/cancel', protect, authorize('vendor'), async (req, res, 
     );
     const bill = canceled || await Bill.findOne(owner);
     if (!bill) throw paymentError(404, 'Bill not found.');
-    res.json({ success: true, bill: bill.toSummary() });
+    res.set('Cache-Control', 'no-store');
+    res.json({ success: true, bill: { ...bill.toSummary(), payer: await vendorBillPayer(bill) } });
   } catch (err) {
     next(err);
   }

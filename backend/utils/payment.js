@@ -1,5 +1,7 @@
 const mongoose = require('mongoose');
 const User = require('../models/User');
+const Transaction = require('../models/Transaction');
+const { accountUsername } = require('./username');
 
 const toPaise = (amount) => {
   if (!['string', 'number'].includes(typeof amount) || !/^\d+(\.\d{1,2})?$/.test(String(amount).trim())) {
@@ -29,4 +31,12 @@ async function lockStudentWallet(studentId, session, requirements) {
   if (!result.matchedCount) throw paymentError(403, 'The student wallet is locked or unavailable.');
 }
 
-module.exports = { toPaise, paymentError, validId, balanceAtLeast, adjustBalance, lockStudentWallet };
+async function vendorBillPayer(bill) {
+  if (!bill.payment) return undefined;
+  const payment = await Transaction.findById(bill.payment).select('sender')
+    .populate({ path: 'sender', select: 'username role email', match: { role: 'student' } });
+  if (!payment?.sender) return undefined;
+  return { username: accountUsername(payment.sender), email: payment.sender.email };
+}
+
+module.exports = { toPaise, paymentError, validId, balanceAtLeast, adjustBalance, lockStudentWallet, vendorBillPayer };
