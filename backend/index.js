@@ -62,6 +62,8 @@ app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
 // Health check endpoint
 app.get('/api/health', (req, res) => {
+  const commit = process.env.RENDER_GIT_COMMIT;
+  if (commit) res.set('X-CampusPay-Revision', commit);
   res.status(200).json({ status: 'UP', message: 'Campus Pay API is running smoothly' });
 });
 
